@@ -70186,6 +70186,57 @@ function parse_profileFor(customizationId, r, root) {
     return guess;
 }
 
+;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/date-feedback.js
+const DATE_HELP = "https://github.com/attestwire/en16931#date-errors-in-forms";
+const months = "January February March April May June July August September October November December".split(" ");
+function label(path) {
+    switch (path) {
+        case "issueDate": return "invoice issue date";
+        case "dueDate": return "payment due date";
+        case "taxPointDate": return "VAT tax point date";
+        case "deliveryDate": return "delivery date";
+        case "invoicingPeriod.startDate": return "start date of the billing period";
+        case "invoicingPeriod.endDate": return "end date of the billing period";
+    }
+    // The user sees one-based positions. The input path retains the array index.
+    const position = Number(path.slice(path.indexOf("[") + 1, path.indexOf("]"))) + 1;
+    if (path.startsWith("precedingInvoices"))
+        return `issue date on previous invoice ${position}`;
+    return `period ${path.endsWith("startDate") ? "start" : "end"} date on line ${position}`;
+}
+function explain(path, value, cii) {
+    const name = label(path);
+    const match = typeof value === "string" && /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+    if (!match)
+        return cii
+            ? `Enter the ${name} as YYYYMMDD, for example 20260731.`
+            : `Enter the ${name} as YYYY-MM-DD, for example 2026-07-31.`;
+    const year = Number(match[1]), month = Number(match[2]), day = Number(match[3]);
+    if (year < 100)
+        return `Check the year in the ${name}. Attestwire supports years 0100 to 9999.`;
+    if (month < 1 || month > 12)
+        return `Enter a month from 01 to 12 for the ${name}.`;
+    const last = new Date(Date.UTC(year, month, 0)).getUTCDate();
+    if (day < 1)
+        return `Enter a day from 01 to ${last} for the ${name}.`;
+    return `${months[month - 1]} ${match[1]} has only ${last} days. Check the ${name} and enter it again.`;
+}
+/** File diagnostics use the source syntax and XPath instead of an invoice object path. */
+function dateFeedback(inputPath, value, document) {
+    const shortMessage = explain(inputPath, value, document?.root.local === "CrossIndustryInvoice");
+    return document ? { shortMessage } : { inputPath, shortMessage };
+}
+/** One message per missing issue date or malformed date field. The detailed findings stay intact. */
+function dateFieldErrors(result) {
+    const fields = new Map();
+    for (const { inputPath, shortMessage } of result.errors) {
+        if (inputPath && shortMessage && !fields.has(inputPath)) {
+            fields.set(inputPath, { inputPath, shortMessage, docsUrl: DATE_HELP });
+        }
+    }
+    return [...fields.values()];
+}
+
 ;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/codelists/country.js
 /**
  * GENERATED FILE — do not edit by hand.
@@ -73075,6 +73126,7 @@ const codelistRules = [
 
 
 
+
 /**
  * Core EN 16931 rules (BR-*) that the current input model can express and that
  * `rules.ts` did not yet cover.
@@ -73546,13 +73598,14 @@ const coreRules = [
     // Peppol states the rule explicitly, so on that profile we report its id;
     // elsewhere the finding is ours, because core EN 16931 leaves it to the
     // schema and there is no BR-* to cite.
-    (inv) => {
+    (inv, ctx) => {
         const out = [];
         const check = (value, field, label, setter, xpath) => {
             if (blank(value) || isIsoDate(value))
                 return;
             const peppol = isPeppol(inv);
             out.push({
+                ...dateFeedback(setter, value, ctx?.document),
                 rule: peppol ? "PEPPOL-EN16931-F001" : "ATW-DATE-NOT-A-CALENDAR-DATE",
                 field,
                 severity: "fatal",
@@ -73562,7 +73615,7 @@ const coreRules = [
                 fix: `Set ${setter} to an ISO 8601 calendar date — four-digit year, two-digit month, two-digit day, separated by hyphens, with no time part and no timezone. If you are formatting a JavaScript Date, note that toISOString() appends a time part that must be trimmed, and that it converts to UTC first, which can move the date by a day.`,
                 example: `"${setter.split(".").pop()}": "2026-07-31"`,
                 xpath,
-                docsUrl: peppol ? `${DOCS}/PEPPOL-EN16931-F001` : LIMITS_DOCS,
+                docsUrl: peppol ? `${DOCS}/PEPPOL-EN16931-F001` : DATE_HELP,
             });
         };
         check(inv.issueDate, "BT-2", "invoice issue date", "issueDate", "/ubl:Invoice/cbc:IssueDate");
@@ -74698,7 +74751,7 @@ function vat_scenarios_applyVatScenarios(input) {
 
 const facts = (inv) => inv;
 /** "Line 2", "The document level charge at charges[0]". */
-const label = (item) => item.kind === "line"
+const rules_defaults_label = (item) => item.kind === "line"
     ? `Line ${item.index + 1}`
     : `The document level ${item.kind} at ${item.kind}s[${item.index}]`;
 /** "lines[1]", "charges[0]": the path a fix names. */
@@ -74888,7 +74941,7 @@ const defaultsRules = [
                 rule: "ATW-VAT-SCENARIO-UNKNOWN",
                 field: TERMS[item.kind].category,
                 severity: "fatal",
-                message: `${label(item)} states vatScenario ${quote(item.scenario)}, which is not one of the five scenarios this build knows: ${SCENARIO_LIST}. Nothing was filled in from it, ${item.stated === undefined
+                message: `${rules_defaults_label(item)} states vatScenario ${quote(item.scenario)}, which is not one of the five scenarios this build knows: ${SCENARIO_LIST}. Nothing was filled in from it, ${item.stated === undefined
                     ? `so the ${item.kind} has no VAT category`
                     : `so the ${item.kind} keeps its own vatCategory ${quote(item.stated)} and nothing else`}.`,
                 fix: `${guess ? `Did you mean "${guess}"? ` : ""}Set ${pathOf(item)}.vatScenario to one of the five, or remove it and state vatCategory (and vatRate) yourself.`,
@@ -74921,7 +74974,7 @@ const defaultsRules = [
                 rule: "ATW-VAT-SCENARIO-CONFLICT",
                 field: TERMS[item.kind].category,
                 severity: "fatal",
-                message: `${label(item)} states vatScenario "${scenario}", which stands for VAT category ${item.category} (${CATEGORY_NAMES[item.category]}), and also vatCategory ${quote(item.stated)}. The scenario says what happened and the category is its code, so one of the two is wrong. An explicit category wins over a scenario, so the document would say ${quote(item.stated)} and nothing from the scenario would be written.`,
+                message: `${rules_defaults_label(item)} states vatScenario "${scenario}", which stands for VAT category ${item.category} (${CATEGORY_NAMES[item.category]}), and also vatCategory ${quote(item.stated)}. The scenario says what happened and the category is its code, so one of the two is wrong. An explicit category wins over a scenario, so the document would say ${quote(item.stated)} and nothing from the scenario would be written.`,
                 fix: `Remove one of the two from ${pathOf(item)}: drop vatCategory to let the scenario decide the code, or drop vatScenario if ${quote(item.stated)} is what you meant.`,
                 example: `"vatScenario": "${scenario}"`,
                 ...(lineXpath(inv, item, "cbc:ID") ? { xpath: lineXpath(inv, item, "cbc:ID") } : {}),
@@ -74988,7 +75041,7 @@ const defaultsRules = [
                 rule: "ATW-VAT-SCENARIO-FACT-MISSING",
                 field: term,
                 severity: "fatal",
-                message: `${label(item)} follows vatScenario "domestic"${item.inherited ? ", the invoice's," : ""} and states no vatRate. A domestic supply is taxed at the standard rate or at a reduced one, and which applies depends on what was sold, so the rate (${term}) is never guessed: it has to come from you. Without it the ${item.kind} is standard rated with no rate, which EN 16931 rejects (${RATE_RULE[item.kind]}).`,
+                message: `${rules_defaults_label(item)} follows vatScenario "domestic"${item.inherited ? ", the invoice's," : ""} and states no vatRate. A domestic supply is taxed at the standard rate or at a reduced one, and which applies depends on what was sold, so the rate (${term}) is never guessed: it has to come from you. Without it the ${item.kind} is standard rated with no rate, which EN 16931 rejects (${RATE_RULE[item.kind]}).`,
                 fix: `Set ${pathOf(item)}.vatRate to the percentage that applies to it, for example 19 or 7 in Germany, or 20, 10 or 5.5 in France.`,
                 example: `"vatScenario": "domestic", "vatRate": 19`,
                 ...(xpath ? { xpath } : {}),
@@ -77757,6 +77810,7 @@ const MIME_CODES_SET = new Set(MIME_CODES);
 ;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/rules-references.js
 
 
+
 /**
  * References, parties, periods and the second currency.
  *
@@ -78139,7 +78193,7 @@ const referenceRules = [
     // is not a well-formed calendar date is a validity failure in its own right
     // — the XPath raises rather than returning false, which is reported against
     // this same rule id.
-    (inv) => {
+    (inv, ctx) => {
         const period = inv.invoicingPeriod;
         if (!period)
             return null;
@@ -78150,6 +78204,7 @@ const referenceRules = [
             if (isIsoDate(value))
                 return true;
             out.push({
+                ...dateFeedback(`invoicingPeriod.${element === "StartDate" ? "startDate" : "endDate"}`, value, ctx?.document),
                 rule: "BR-29",
                 field,
                 severity: "fatal",
@@ -78208,7 +78263,7 @@ const referenceRules = [
     // period end date (BT-135) are given, the end date shall be later or equal
     // to the start date. Same xs:date cast, same consequence for a malformed
     // value, reported under this rule id.
-    (inv) => {
+    (inv, ctx) => {
         const out = [];
         for (const [index, line] of linesOf(inv).entries()) {
             const period = line?.period;
@@ -78220,6 +78275,7 @@ const referenceRules = [
                 if (isIsoDate(value))
                     return true;
                 out.push({
+                    ...dateFeedback(`lines[${index}].period.${element === "StartDate" ? "startDate" : "endDate"}`, value, ctx?.document),
                     rule: "BR-30",
                     field,
                     severity: "fatal",
@@ -79850,6 +79906,7 @@ function applyDefaults(input) {
 
 
 
+
 /**
  * Input-level business rules, evaluated before XML generation.
  *
@@ -80165,9 +80222,10 @@ const baseInputRules = [
         })
         : null,
     // BR-03: An Invoice shall have an Invoice issue date (BT-2).
-    (inv) => {
+    (inv, ctx) => {
         if (rules_blank(inv.issueDate)) {
             return rules_err({
+                ...dateFeedback("issueDate", inv.issueDate, ctx?.document),
                 rule: "BR-03",
                 field: "BT-2",
                 severity: "fatal",
@@ -80180,6 +80238,7 @@ const baseInputRules = [
         }
         if (!ISO_DATE.test(inv.issueDate)) {
             return rules_err({
+                ...dateFeedback("issueDate", inv.issueDate, ctx?.document),
                 rule: "BR-03",
                 field: "BT-2",
                 severity: "fatal",
@@ -82956,7 +83015,7 @@ function buildSarif(results, { engineVersion, generatedAt, rulesetVersions } = {
  * `test/metadata.test.js`, which compares this string against both the installed
  * package and the exact pin in our own `package.json`.
  */
-const ENGINE_VERSION = "1.7.2";
+const ENGINE_VERSION = "1.8.0";
 
 /** Name reported in the SARIF driver and the summary. */
 const ENGINE_NAME = "@attestwire/en16931";
