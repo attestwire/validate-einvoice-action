@@ -70371,15 +70371,9 @@ function totals_formatNumber(value, decimals = 2) {
     const rounded = roundTo(value, decimals);
     return (rounded === 0 ? 0 : rounded).toFixed(decimals);
 }
-/**
- * Maximum decimals kept on a unit price. See {@link formatPrice}.
- *
- * Eight is not a rule from anywhere — EN 16931 sets no cap on BT-146 — it is a
- * ceiling on how much floating-point noise can reach the document. A price with
- * more than eight decimals is beyond what a double represents cleanly at
- * invoice magnitudes anyway.
- */
-const MAX_PRICE_DECIMALS = 8;
+// Ignore one floating-point step of noise near ordinary eight-place prices.
+// This must never cap precision on metered services with large quantities.
+const PRICE_NOISE_PLACES = 8;
 /**
  * Render a unit price (BT-146 item net price, BT-147 item price discount,
  * BT-148 item gross price) at its natural precision, never below two decimals.
@@ -70416,20 +70410,20 @@ function totals_formatPrice(value) {
         throw new RangeError(`Cannot format the price ${value}: it is at or above 1e21, where JavaScript ` +
             `switches to exponent notation and xs:decimal has no exponent form.`);
     }
-    const rounded = roundTo(value, MAX_PRICE_DECIMALS);
-    if (rounded === 0) {
-        // Smaller than the last decimal we keep. Say so as zero rather than as
-        // exponent notation, which is not valid in an XSD decimal.
-        return "0.00";
+    // Suppress noise such as 0.1 + 0.2 without losing a genuine ninth
+    // decimal. 10,000,000 × 0.000001234 must still agree with EUR 12.34.
+    const simple = Number(value.toFixed(PRICE_NOISE_PLACES));
+    const price = Math.abs(simple - value) <= Math.abs(value) * Number.EPSILON
+        ? simple : value;
+    // String gives the shortest round-tripping decimal. With the guard
+    // above, only small magnitudes can use scientific notation.
+    const [mantissa, exponent] = String(Math.abs(price)).split("e-");
+    const sign = price < 0 ? "-" : "";
+    if (exponent !== undefined) {
+        return sign + "0." + "0".repeat(Number(exponent) - 1) + mantissa.replace(".", "");
     }
-    // `toFixed` at a fixed width never produces exponent notation for the
-    // magnitudes an invoice carries, and `rounded` is already snapped to the
-    // grid, so the digits beyond it are zeros to be trimmed.
-    const fixed = rounded.toFixed(MAX_PRICE_DECIMALS);
-    const [whole, decimals = ""] = fixed.split(".");
-    const trimmed = decimals.replace(/0+$/, "");
-    const kept = trimmed.length < 2 ? decimals.slice(0, 2) : trimmed;
-    return `${whole}.${kept}`;
+    const [whole, decimals = ""] = mantissa.split(".");
+    return sign + whole + "." + decimals.padEnd(2, "0");
 }
 /** Maximum decimals kept on a quantity. See {@link formatQuantity}. */
 const MAX_QUANTITY_DECIMALS = 12;
@@ -82962,7 +82956,7 @@ function buildSarif(results, { engineVersion, generatedAt, rulesetVersions } = {
  * `test/metadata.test.js`, which compares this string against both the installed
  * package and the exact pin in our own `package.json`.
  */
-const ENGINE_VERSION = "1.5.0";
+const ENGINE_VERSION = "1.7.1";
 
 /** Name reported in the SARIF driver and the summary. */
 const ENGINE_NAME = "@attestwire/en16931";
