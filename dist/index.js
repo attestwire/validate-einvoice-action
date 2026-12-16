@@ -77190,7 +77190,8 @@ const peppolRules = [
     },
     // --- PEPPOL-EN16931-R055: the two VAT totals point the same way --------
     (inv, ctx) => {
-        if (!isPeppol(inv) && !isXr3Document(inv, ctx))
+        const xrInput = !ctx?.document && (inv.profile === "xrechnung-ubl" || inv.profile === "xrechnung-cii");
+        if (!xrInput && !isPeppol(inv) && !isXr3Document(inv, ctx))
             return null;
         if (!isNumber(inv.taxAmountInAccountingCurrency))
             return null;
@@ -77204,14 +77205,14 @@ const peppolRules = [
         if (sameSign)
             return null;
         return err({
-            rule: "PEPPOL-EN16931-R055",
+            rule: xrInput ? "ATW-CONVERTED-VAT-SIGN" : "PEPPOL-EN16931-R055",
             field: ["BT-110", "BT-111"],
             severity: "fatal",
-            message: `The invoice total VAT amount (BT-110) is ${taxAmount.toFixed(2)} ${inv.currency} and the same total in the VAT accounting currency (BT-111) is ${other.toFixed(2)} ${inv.vatAccountingCurrency ?? ""}. The two must carry the same operational sign, because they are one figure expressed twice — an exchange rate scales a number, it never flips it. Opposite signs mean the second figure was taken from a different document, or that a credit was converted without its sign. ${isPeppol(inv) ? PROFILE_NOTE : "XRechnung 3.0 also requires this Peppol rule."}`,
+            message: xrInput ? "The converted VAT has the opposite sign to the invoice VAT. Check the amounts before you export the invoice." : `The invoice total VAT amount (BT-110) is ${taxAmount.toFixed(2)} ${inv.currency} and the same total in the VAT accounting currency (BT-111) is ${other.toFixed(2)} ${inv.vatAccountingCurrency ?? ""}. The two must carry the same operational sign, because they are one figure expressed twice — an exchange rate scales a number, it never flips it. Opposite signs mean the second figure was taken from a different document, or that a credit was converted without its sign. ${isPeppol(inv) ? PROFILE_NOTE : "XRechnung 3.0 also requires this Peppol rule."}`,
             fix: `Set taxAmountInAccountingCurrency to the computed VAT total converted at the rate your tax authority prescribes for the tax point, keeping the sign: ${taxAmount.toFixed(2)} ${inv.currency} converts to a figure with the same sign, never the opposite one.`,
-            example: `"taxAmountInAccountingCurrency": ${Math.abs(other).toFixed(2)}`,
+            example: `"taxAmountInAccountingCurrency": ${(Math.sign(taxAmount) * Math.abs(other)).toFixed(2)}`,
             xpath: "/ubl:Invoice/cac:TaxTotal/cbc:TaxAmount",
-            docsUrl: rules_peppol_page("PEPPOL-EN16931-R055"),
+            docsUrl: xrInput ? "https://github.com/attestwire/en16931#erpnext" : rules_peppol_page("PEPPOL-EN16931-R055"),
         });
     },
     // --- PEPPOL-EN16931-R061: a direct debit names its mandate -------------
@@ -77875,6 +77876,47 @@ const additionalDocumentReferencePath = (position) => `/ubl:Invoice/cac:Addition
  */
 const supportingDocumentPosition = (inv, index) => (inv.invoicedObjectIdentifier ? 1 : 0) + index + 1;
 const referenceRules = [
+    // Input only. A core document can legitimately reuse the first TaxTotal
+    // if no second total was supplied. Leave XML and Peppol to their own rules.
+    (inv, ctx) => {
+        if (ctx?.document || inv.profile === "peppol-bis-3")
+            return null;
+        const currency = inv.currency?.trim().toUpperCase();
+        if (!currency || !CURRENCY_CODES_SET.has(currency) ||
+            inv.vatAccountingCurrency?.trim().toUpperCase() !== currency)
+            return null;
+        const second = inv.taxAmountInAccountingCurrency !== undefined;
+        if (!second && inv.profile !== "xrechnung-ubl" && inv.profile !== "xrechnung-cii")
+            return null;
+        return err({
+            rule: "ATW-DUPLICATE-VAT-CURRENCY", field: "BT-6", severity: "fatal",
+            message: second
+                ? `You entered ${currency} for both the invoice and the VAT report. A second ${currency} VAT total would make this file invalid.`
+                : `You entered ${currency} twice. Only enter a VAT reporting currency if it differs from the invoice currency.`,
+            fix: "Remove vatAccountingCurrency and taxAmountInAccountingCurrency. If you report VAT in another currency, enter that currency and its VAT total instead.",
+            example: '"currency": "USD", "vatAccountingCurrency": "EUR", "taxAmountInAccountingCurrency": 20.70',
+            xpath: "/ubl:Invoice/cbc:TaxCurrencyCode",
+            docsUrl: "https://github.com/attestwire/en16931#erpnext",
+        });
+    },
+    (inv, ctx) => {
+        const code = inv.payment?.meansCode;
+        if (ctx?.document || (code !== "58" && code !== "59"))
+            return null;
+        const currency = inv.currency?.trim().toUpperCase();
+        if (!currency || currency === "EUR" || !CURRENCY_CODES_SET.has(currency))
+            return null;
+        return err({
+            rule: "ATW-SEPA-SETTLEMENT-CURRENCY", field: "BT-81", severity: "warning",
+            message: `This invoice is in ${currency}. SEPA payments use euros. Check the agreed payment currency before you send the invoice.`,
+            fix: code === "58"
+                ? "For a standard bank transfer, use payment.meansCode 30. If the buyer will pay in euros through SEPA, keep the current code."
+                : "If the buyer will pay by SEPA direct debit in euros, keep the current code. Otherwise confirm the payment method and replace the direct debit instructions.",
+            example: '"meansCode": "' + code + '"',
+            xpath: "/ubl:Invoice/cac:PaymentMeans/cbc:PaymentMeansCode",
+            docsUrl: "https://github.com/attestwire/en16931#erpnext",
+        });
+    },
     // BR-17: The Payee name (BT-59) shall be provided in the Invoice, if the
     // Payee (BG-10) is different from the Seller (BG-4).
     //
@@ -83015,7 +83057,7 @@ function buildSarif(results, { engineVersion, generatedAt, rulesetVersions } = {
  * `test/metadata.test.js`, which compares this string against both the installed
  * package and the exact pin in our own `package.json`.
  */
-const ENGINE_VERSION = "1.8.0";
+const ENGINE_VERSION = "1.9.0";
 
 /** Name reported in the SARIF driver and the summary. */
 const ENGINE_NAME = "@attestwire/en16931";
