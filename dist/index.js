@@ -71076,6 +71076,27 @@ function documentRules(inv, root, ctx) {
         fail("ATW-XSD-UBL-DUE-DATE", "BT-9", "A UBL 2.1 credit note cannot carry DueDate at its root.", "Move the date to PaymentMeans/PaymentDueDate on the credit note.");
     }
     const xr = isXr3Document(inv, ctx);
+    // Check sibling cardinality on the source tree. A mapped model keeps
+    // only one value and allows the caller to omit a type on JSON input.
+    function singleton(parent, ns, name, field) {
+        const duplicate = childrenNamed(parent, ns, name)[1];
+        if (duplicate)
+            fail(cii ? "ATW-XSD-CII-SEQUENCE" : "ATW-XSD-UBL-STRUCTURE", field, `Repeated ${name} under ${parent.local} at line ${duplicate.line}.`, `Keep only one ${name} in this element.`);
+    }
+    if (cii) {
+        const header = firstChild(root, rsm, "ExchangedDocument");
+        if (!header || !firstChild(header, ram, "TypeCode")?.text.trim())
+            fail("BR-04", "BT-3", "Missing CII document type.", "Set ram:TypeCode in rsm:ExchangedDocument.");
+        if (header) {
+            singleton(header, ram, "TypeCode", "BT-3");
+            singleton(header, ram, "IssueDateTime", "BT-2");
+        }
+    }
+    else {
+        singleton(root, document_rules_CBC, "BuyerReference", "BT-10");
+        singleton(root, document_rules_CBC, "IssueDate", "BT-2");
+        singleton(root, document_rules_CBC, root.local === "CreditNote" ? "CreditNoteTypeCode" : "InvoiceTypeCode", "BT-3");
+    }
     const network = xr || isPeppol(inv);
     const child = (node, name) => firstChild(node, cii ? ram : document_rules_CBC, name);
     const values = (nodes, name) => nodes.flatMap((n) => childrenNamed(n, document_rules_CBC, name));
@@ -71096,6 +71117,10 @@ function documentRules(inv, root, ctx) {
             text.trim() && Number(text) <= 0 && !isPeppol(inv))
             fail("PEPPOL-EN16931-R121", "BT-149", "The price base quantity must be positive.", "Use the positive quantity to which the price applies.");
         if (cii && ns === ram) {
+            if (local === "ApplicableHeaderTradeAgreement")
+                singleton(node, ram, "BuyerReference", "BT-10");
+            if (xr && local === "SpecifiedLineTradeSettlement" && childrenNamed(node, ram, "ApplicableTradeTax").length > 1)
+                fail("CII-SR-454", "BT-151", "Multiple tax groups on one XRechnung line.", "Keep one ApplicableTradeTax per line. Put the tax breakdowns in the header settlement.");
             if (local === "ApplicableTradeTax" && child(node, "TypeCode")?.text.trim() === "VAT") {
                 const cat = child(node, "CategoryCode")?.text.trim();
                 if (parent.local === "SpecifiedLineTradeSettlement" &&
@@ -81640,6 +81665,8 @@ function notADocument(value) {
  * ```
  */
 function validate(document, options = {}) {
+    if (options.mode !== undefined && options.mode !== "strict" && options.mode !== "kosit")
+        throw new TypeError("Validation mode must be strict or kosit.");
     let xml;
     let container = null;
     let extracted;
@@ -81755,7 +81782,10 @@ function validate(document, options = {}) {
             fix: `Leave the profile out to use the one the document declares, or pick a ${syntax.toUpperCase()} profile.`,
         });
     }
+    const verdicts = options.mode === undefined ? undefined : assess(findings, options.mode, root, invoice, syntax, container === null && invoice.profile === parsed.invoice.profile &&
+        parsed.customizationId?.trim() === "urn:cen.eu:en16931:2017#compliant#urn:xeinkauf.de:kosit:xrechnung_3.0");
     return {
+        ...(verdicts ? { verdicts } : {}),
         valid: findings.every((f) => f.severity !== "fatal"),
         syntax,
         profile: invoice.profile,
@@ -81770,6 +81800,73 @@ function validate(document, options = {}) {
     };
 }
 // ---------------------------------------------------------------------------
+// XRechnung 3.0.2, scenarios.xml and CII-DT-097. Keep strict findings
+// intact unless the caller explicitly selects the compatibility estimate.
+function assess(findings, mode, root, invoice, syntax, declared) {
+    const strictValid = !findings.some(f => f.severity === "fatal");
+    const configuration = "KoSIT 1.6.3 / XRechnung 3.0.2";
+    if (!declared || invoice.profile !== "xrechnung-" + syntax)
+        return { mode: "strict", configuration, strictValid, kositAccepted: null,
+            explanation: "Only standalone XRechnung 3.0 UBL or CII XML supports this estimate. Strict validation applies." };
+    const reasons = new Set();
+    let kositAccepted = true;
+    let blockingDate = "";
+    for (const f of findings) {
+        if (f.severity !== "fatal")
+            continue;
+        let reason = "";
+        if (f.rule === "BR-CL-23")
+            reason = "The unit code is outside the permitted list. Strict validation rejects it. KoSIT treats BR-CL-23 as a warning. Use the code for the actual unit, such as HUR for hours.";
+        if (f.rule === "BR-CL-21")
+            reason = "The item identifier uses an unrecognised scheme. Strict validation rejects it. KoSIT treats BR-CL-21 as a warning. Check the scheme against ISO 6523.";
+        if (f.rule === "ATW-DATE-NOT-A-CALENDAR-DATE" && f.field === "BT-2") {
+            const child = (el, ns, name) => el?.children.find(c => c.namespace === ns && c.local === name);
+            const { rsm, ram, udt } = CII_NAMESPACES;
+            const date = child(child(child(root, rsm, "ExchangedDocument"), ram, "IssueDateTime"), udt, "DateTimeString");
+            // Check the original lexical form. The normalised model alone cannot
+            // distinguish 20260229 from a malformed, hyphenated CII date.
+            const issue = syntax === "ubl" ? invoice.issueDate.replace(/-/g, "") : date?.text.trim() ?? "";
+            if ((syntax === "ubl" || (date && attr(date, "format") === "102")) && /^[0-9]{4}(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])$/.test(issue) && /^\d{4}-\d{2}-\d{2}$/.test(invoice.issueDate)) {
+                const [year = 0, month = 0, day = 0] = invoice.issueDate.split("-").map(Number);
+                const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+                const last = [0, 31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month] ?? 31;
+                if (year > 0 && day > last) {
+                    const name = "January February March April May June July August September October November December".split(" ")[month - 1];
+                    const why = month === 2 && !leap ? year + " is not a leap year, so February has only 28 days." :
+                        name + " " + year + " has only " + last + " days.";
+                    const detail = name + " " + day + ", " + year + " does not exist. " + why;
+                    if (syntax === "ubl") {
+                        kositAccepted = false;
+                        blockingDate = detail + " UBL requires a real calendar date. Both checks reject it.";
+                        f.message = blockingDate;
+                        f.fix = "Confirm the issue date on the original invoice and enter it as YYYY-MM-DD.";
+                        continue;
+                    }
+                    reason = detail +
+                        " Strict validation checks the calendar. KoSIT’s CII rule checks the eight digits and allows days 01 through 31 in every month. Confirm the actual issue date before sending.";
+                    f.message = reason;
+                    f.fix = "Check the source invoice and enter its actual issue date in YYYYMMDD format.";
+                }
+            }
+        }
+        if (!reason) {
+            kositAccepted = false;
+            continue;
+        }
+        if (reasons.size < 5)
+            reasons.add(reason);
+        if (f.rule !== "ATW-DATE-NOT-A-CALENDAR-DATE")
+            f.message = reason + " " + f.message;
+        if (mode === "kosit")
+            f.severity = "warning";
+    }
+    if (blockingDate)
+        reasons.add(blockingDate);
+    else if (reasons.size && !kositAccepted)
+        reasons.add("Other errors still block acceptance.");
+    return { mode, strictValid, kositAccepted, configuration,
+        explanation: reasons.size ? [...reasons].join(" ") : "The strict verdict and the KoSIT estimate agree." };
+}
 function unreadable(rule, message, fix, error) {
     const result = {
         valid: false,
@@ -82104,6 +82201,7 @@ async function post(url, bytes, contentType, apiKey, fetchImpl) {
         headers: {
           "content-type": contentType,
           authorization: `Bearer ${apiKey}`,
+          "x-attestwire-integration": "github-action",
           "user-agent": "attestwire/validate-einvoice-action",
         },
         body: bytes,
@@ -82864,7 +82962,7 @@ function buildSarif(results, { engineVersion, generatedAt, rulesetVersions } = {
  * `test/metadata.test.js`, which compares this string against both the installed
  * package and the exact pin in our own `package.json`.
  */
-const ENGINE_VERSION = "1.0.0";
+const ENGINE_VERSION = "1.5.0";
 
 /** Name reported in the SARIF driver and the summary. */
 const ENGINE_NAME = "@attestwire/en16931";

@@ -68,6 +68,7 @@ async function post(url, bytes, contentType, apiKey, fetchImpl) {
         headers: {
           "content-type": contentType,
           authorization: `Bearer ${apiKey}`,
+          "x-attestwire-integration": "github-action",
           "user-agent": "attestwire/validate-einvoice-action",
         },
         body: bytes,
