@@ -1,32 +1,23 @@
 # Validate E-Invoice (EN 16931)
 
-[Run the free examples](https://attestwire.com/start?via=github-action) · [Get a managed API key](https://attestwire.com/pricing?via=github-action#keyform) · [Compare validator results](https://attestwire.com/validator-benchmark?via=github-action)
+**Catch invoice errors before you send a bill.** Attestwire charges nothing for local checks. GitHub may charge for runner time. When you upgrade, check your saved examples again. New rules can change the result.
 
-Local validation runs offline. This release uses the 1.5 engine. Recheck saved fixtures before deploying, since stricter rules may change previous verdicts.
+[Run the free examples](https://attestwire.com/start?via=github-action) · [Get a managed API key](https://attestwire.com/pricing?via=github-action#keyform) · [Compare validator results](https://attestwire.com/validator-benchmark?via=github-action)
 
 [![CI](https://github.com/attestwire/validate-einvoice-action/actions/workflows/ci.yml/badge.svg)](https://github.com/attestwire/validate-einvoice-action/actions/workflows/ci.yml)
 [![Marketplace](https://img.shields.io/badge/marketplace-validate--e--invoice-blue)](https://github.com/marketplace/actions/validate-e-invoice-en-16931)
-[![engine: @attestwire/en16931 1.10.0](https://img.shields.io/badge/engine-%40attestwire%2Fen16931%401.10.0-blue)](https://www.npmjs.com/package/@attestwire/en16931)
+[![engine: @attestwire/en16931 1.15.0](https://img.shields.io/badge/engine-%40attestwire%2Fen16931%401.15.0-blue)](https://www.npmjs.com/package/@attestwire/en16931)
 [![licence: MIT](https://img.shields.io/badge/licence-MIT-blue.svg)](LICENSE)
 
-**Fail the build when an e-invoice would be rejected — before a customer's ERP,
-a Peppol access point or a tax authority rejects it for you.**
+Check UBL and CII invoices, including XRechnung, Peppol BIS Billing 3.0 and the XML inside a Factur-X or ZUGFeRD PDF. Use the rule ID and suggested fix to correct the invoice. Your customer may apply additional checks.
 
-Validates EN 16931 documents in UBL 2.1 and UN/CEFACT CII — XRechnung, Peppol
-BIS Billing 3.0, and the CII payload inside a Factur-X / ZUGFeRD PDF — against
-270 rule IDs reachable from caller input. Every finding names the official
-rule, the business term it constrains, why the regulation requires it, and the
-fix.
-
-**It runs entirely inside the runner by default.** No API key, no account, no
-network call, nothing leaves your infrastructure. The rule engine is bundled at
-a pinned version, so the same commit gives the same verdict next year.
+**The default check runs on your runner.** You need no account or API key. Local checks never send invoices to Attestwire. GitHub logs and job summaries can include values from your files.
 
 ## Quickstart
 
 ```yaml
 - uses: actions/checkout@v7
-- uses: attestwire/validate-einvoice-action@v1
+- uses: attestwire/validate-einvoice-action@v1.18.0
   with:
     files: |
       invoices/**/*.xml
@@ -91,7 +82,7 @@ falling back to a default and reporting green for a reason nobody can see.
 
 ```yaml
 - id: invoices
-  uses: attestwire/validate-einvoice-action@v1
+  uses: attestwire/validate-einvoice-action@v1.18.0
   with:
     files: "invoices/**/*.xml"
     fail-on: warning
@@ -157,7 +148,7 @@ its page on [attestwire.com/rules](https://attestwire.com/rules):
 >
 > **12** documents · **1** error · **0** warnings · **3** informational
 >
-> Mode: **local** · Rules: bundled `@attestwire/en16931@1.10.0` — pinned, offline, no key · Fails on: `error`
+> Mode: **local** · Rules: bundled `@attestwire/en16931@1.15.0` — pinned, offline, no key · Fails on: `error`
 >
 > ### FAIL — `invoices/2026-000142.xml`
 > UBL · xrechnung-ubl
@@ -170,7 +161,7 @@ its page on [attestwire.com/rules](https://attestwire.com/rules):
 `permissions: security-events: write`:
 
 ```yaml
-- uses: attestwire/validate-einvoice-action@v1
+- uses: attestwire/validate-einvoice-action@v1.18.0
   id: invoices
   with:
     files: "invoices/**/*.xml"
@@ -202,7 +193,7 @@ your invoice broke or the rules moved.
 
 So this action ships the engine **pinned**:
 
-- **Local mode (default)** — `@attestwire/en16931@1.10.0` is bundled into
+- **Local mode (default)** — `@attestwire/en16931@1.15.0` is bundled into
   `dist/index.js`. A given tag of this action always runs exactly those rules.
   Same commit, same verdict, on any runner, offline, forever. You upgrade rules
   the way you upgrade any dependency: by bumping the action's tag, in a pull
@@ -238,7 +229,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: attestwire/validate-einvoice-action@v1
+      - uses: attestwire/validate-einvoice-action@v1.18.0
         with:
           files: "invoices/**/*.xml"
           # On the weekly run only, judge against the current rule set.
@@ -260,7 +251,7 @@ time it was sent. The URLs land in the `record-urls` output and in the job
 summary.
 
 ```yaml
-- uses: attestwire/validate-einvoice-action@v1
+- uses: attestwire/validate-einvoice-action@v1.18.0
   with:
     files: "invoices/**/*.xml"
     api-key: ${{ secrets.ATTESTWIRE_API_KEY }}
