@@ -1,19 +1,19 @@
 # Validate E-Invoice (EN 16931)
 
-**Catch invoice errors before you send a bill.** Attestwire charges nothing for local checks. GitHub may charge for runner time. When you upgrade, check your saved examples again. New rules can change the result.
+**Catch invoice errors before a change to your billing software reaches customers.** This GitHub Action checks your sample invoices on each pull request you configure. It points to failing files and suggests what to fix.
 
-[Run the free examples](https://attestwire.com/start?via=github-action) · [Get a managed API key](https://attestwire.com/pricing?via=github-action#keyform) · [Compare validator results](https://attestwire.com/validator-benchmark?via=github-action)
+Check UBL and CII invoice XML, including XRechnung, Peppol BIS Billing 3.0 and the XML inside a Factur-X or ZUGFeRD PDF. Your customer may apply additional checks.
+
+By default the check runs on your GitHub runner without sending invoices to Attestwire. No key or Attestwire fee is required. GitHub may charge for runner time. Use fictional invoices because logs and job summaries can include values from your files.
 
 [![CI](https://github.com/attestwire/validate-einvoice-action/actions/workflows/ci.yml/badge.svg)](https://github.com/attestwire/validate-einvoice-action/actions/workflows/ci.yml)
 [![Marketplace](https://img.shields.io/badge/marketplace-validate--e--invoice-blue)](https://github.com/marketplace/actions/validate-e-invoice-en-16931)
 [![engine: @attestwire/en16931 1.23.0](https://img.shields.io/badge/engine-%40attestwire%2Fen16931%401.23.0-blue)](https://www.npmjs.com/package/@attestwire/en16931)
 [![licence: MIT](https://img.shields.io/badge/licence-MIT-blue.svg)](LICENSE)
 
-Check UBL and CII invoices, including XRechnung, Peppol BIS Billing 3.0 and the XML inside a Factur-X or ZUGFeRD PDF. Use the rule ID and suggested fix to correct the invoice. Your customer may apply additional checks.
-
-**The default check runs on your runner.** You need no account or API key. Local checks never send invoices to Attestwire. GitHub logs and job summaries can include values from your files.
-
 ## Quickstart
+
+Add these steps to a GitHub Actions job and replace the paths with your invoice folders.
 
 ```yaml
 - uses: actions/checkout@v7
@@ -24,11 +24,9 @@ Check UBL and CII invoices, including XRechnung, Peppol BIS Billing 3.0 and the 
       invoices/**/*.pdf
 ```
 
-That is the whole integration. `files` is required and has no default: every
-matched file is validated, and a repository-wide `**/*.xml` would also match
-`pom.xml` and your IDE's settings, none of which is an invoice. It fails the job
-on any fatal finding, annotates each failing file on the pull request at the
-line concerned, and writes a findings table to the job summary.
+Set `files` to match invoices only. A repository-wide `**/*.xml` would also check unrelated files such as `pom.xml`. By default, a fatal finding stops the job. Review the findings in the job summary, fix the export and run the check again. Recheck saved examples when upgrading because new rules can change results.
+
+[Run the free examples](https://attestwire.com/start?via=github-action) · [Compare validator results](https://attestwire.com/validator-benchmark?via=github-action) · [Get a managed API key](https://attestwire.com/pricing?via=github-action#keyform)
 
 ## What it validates
 

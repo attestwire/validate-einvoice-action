@@ -1,5 +1,5 @@
 name: "Validate E-Invoice (EN 16931)"
-description: "Validate EN 16931 e-invoices (UBL, CII, Factur-X PDF) in CI. Runs locally by default — no API key, no network."
+description: "Catch EN 16931 invoice errors in pull requests. Check UBL, CII and Factur-X PDF on your runner. No key required by default."
 author: "Attestwire"
 
 branding:
