@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/attestwire/validate-einvoice-action/actions/workflows/ci.yml/badge.svg)](https://github.com/attestwire/validate-einvoice-action/actions/workflows/ci.yml)
 [![Marketplace](https://img.shields.io/badge/marketplace-validate--e--invoice-blue)](https://github.com/marketplace/actions/validate-e-invoice-en-16931)
-[![engine: @attestwire/en16931 1.15.0](https://img.shields.io/badge/engine-%40attestwire%2Fen16931%401.15.0-blue)](https://www.npmjs.com/package/@attestwire/en16931)
+[![engine: @attestwire/en16931 1.23.0](https://img.shields.io/badge/engine-%40attestwire%2Fen16931%401.23.0-blue)](https://www.npmjs.com/package/@attestwire/en16931)
 [![licence: MIT](https://img.shields.io/badge/licence-MIT-blue.svg)](LICENSE)
 
 Check UBL and CII invoices, including XRechnung, Peppol BIS Billing 3.0 and the XML inside a Factur-X or ZUGFeRD PDF. Use the rule ID and suggested fix to correct the invoice. Your customer may apply additional checks.
@@ -17,7 +17,7 @@ Check UBL and CII invoices, including XRechnung, Peppol BIS Billing 3.0 and the 
 
 ```yaml
 - uses: actions/checkout@v7
-- uses: attestwire/validate-einvoice-action@v1.18.0
+- uses: attestwire/validate-einvoice-action@v1.19.0
   with:
     files: |
       invoices/**/*.xml
@@ -82,7 +82,7 @@ falling back to a default and reporting green for a reason nobody can see.
 
 ```yaml
 - id: invoices
-  uses: attestwire/validate-einvoice-action@v1.18.0
+  uses: attestwire/validate-einvoice-action@v1.19.0
   with:
     files: "invoices/**/*.xml"
     fail-on: warning
@@ -148,7 +148,7 @@ its page on [attestwire.com/rules](https://attestwire.com/rules):
 >
 > **12** documents · **1** error · **0** warnings · **3** informational
 >
-> Mode: **local** · Rules: bundled `@attestwire/en16931@1.15.0` — pinned, offline, no key · Fails on: `error`
+> Mode: **local** · Rules: bundled `@attestwire/en16931@1.23.0` — pinned, offline, no key · Fails on: `error`
 >
 > ### FAIL — `invoices/2026-000142.xml`
 > UBL · xrechnung-ubl
@@ -161,7 +161,7 @@ its page on [attestwire.com/rules](https://attestwire.com/rules):
 `permissions: security-events: write`:
 
 ```yaml
-- uses: attestwire/validate-einvoice-action@v1.18.0
+- uses: attestwire/validate-einvoice-action@v1.19.0
   id: invoices
   with:
     files: "invoices/**/*.xml"
@@ -193,7 +193,7 @@ your invoice broke or the rules moved.
 
 So this action ships the engine **pinned**:
 
-- **Local mode (default)** — `@attestwire/en16931@1.15.0` is bundled into
+- **Local mode (default)** — `@attestwire/en16931@1.23.0` is bundled into
   `dist/index.js`. A given tag of this action always runs exactly those rules.
   Same commit, same verdict, on any runner, offline, forever. You upgrade rules
   the way you upgrade any dependency: by bumping the action's tag, in a pull
@@ -229,7 +229,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: attestwire/validate-einvoice-action@v1.18.0
+      - uses: attestwire/validate-einvoice-action@v1.19.0
         with:
           files: "invoices/**/*.xml"
           # On the weekly run only, judge against the current rule set.
@@ -251,7 +251,7 @@ time it was sent. The URLs land in the `record-urls` output and in the job
 summary.
 
 ```yaml
-- uses: attestwire/validate-einvoice-action@v1.18.0
+- uses: attestwire/validate-einvoice-action@v1.19.0
   with:
     files: "invoices/**/*.xml"
     api-key: ${{ secrets.ATTESTWIRE_API_KEY }}

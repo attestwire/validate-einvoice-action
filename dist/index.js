@@ -61921,6 +61921,484 @@ function glob_hashFiles(patterns_1) {
     });
 }
 //# sourceMappingURL=glob.js.map
+;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/totals.js
+/**
+ * Document rounding, per EN 16931 §"Rounding" and BR-DEC-*: monetary amounts
+ * carry at most two decimals, and document-level sums are sums of the *already
+ * rounded* line amounts — not the rounded sum of unrounded lines. Getting this
+ * backwards is the single most common cause of a BR-CO-10 / BR-CO-13 rejection.
+ */
+/**
+ * Half-up rounding to 2 decimals, away from zero.
+ *
+ * Neither `Math.round(x * 100) / 100` nor `toFixed(2)` is correct here:
+ *   - `1.005 * 100` is 100.49999999999999 in IEEE 754, so `Math.round` yields
+ *     1.00 where every tax authority expects 1.01 (same for 8.165, 8.575, …).
+ *   - `(2.675).toFixed(2)` is "2.67", because toFixed works from the binary
+ *     value rather than the decimal literal.
+ * Re-normalising through `toPrecision(15)` discards the representation error
+ * before the rounding decision is made, so half-up applies to the decimal the
+ * caller actually wrote.
+ */
+function round2(value) {
+    if (!Number.isFinite(value)) {
+        throw new RangeError(`Cannot round non-finite amount: ${value}`);
+    }
+    if (value === 0)
+        return 0;
+    const sign = value < 0 ? -1 : 1;
+    const scaled = Number((Math.abs(value) * 100).toPrecision(15));
+    return (sign * Math.round(scaled)) / 100;
+}
+/**
+ * The largest absolute monetary amount this library computes with, including
+ * every total it derives: 999,999,999,999.99.
+ *
+ * Not an EN 16931 rule — the standard sets no ceiling. It is a representation
+ * limit of the number-based API: `round2` re-normalises through 15 significant
+ * digits, and 14 digits of cents keeps every amount a digit inside that, where
+ * a JS number still holds the cents exactly. Further out a sum would lose cents
+ * without saying so, so the arithmetic refuses instead: `computeTotals` and the generators throw `AmountRangeError`,
+ * and `validateInput` reports ATW-AMOUNT-OUT-OF-RANGE as a finding.
+ */
+const MAX_MONETARY_AMOUNT = 999_999_999_999.99;
+const MAX_CENTS = 99999999999999n;
+/** An amount, or a total computed from amounts, is beyond `MAX_MONETARY_AMOUNT`. */
+class AmountRangeError extends RangeError {
+    /** The offending amount, as supplied or as computed. */
+    amount;
+    constructor(amount) {
+        super(`Monetary amount ${amount} exceeds the supported absolute maximum of ${MAX_MONETARY_AMOUNT}.`);
+        this.name = "AmountRangeError";
+        this.amount = amount;
+    }
+}
+/**
+ * Totals are summed in exact integer cents. Each amount is rounded half-up
+ * first (so the sum is of already-rounded amounts, as EN 16931 requires) and
+ * then added as a BigInt, so a 10,000-line invoice cannot drift by the cent
+ * that repeated float addition loses.
+ */
+function toCents(value) {
+    if (Math.abs(value) > MAX_MONETARY_AMOUNT)
+        throw new AmountRangeError(value);
+    return BigInt(Math.round(round2(value) * 100));
+}
+function fromCents(value) {
+    if (value > MAX_CENTS || value < -MAX_CENTS) {
+        throw new AmountRangeError(Number(value) / 100);
+    }
+    return Number(value) / 100;
+}
+/** Σ of already-rounded amounts, exact, negative adjustments included. */
+function sumAmounts(values) {
+    return fromCents(values.reduce((sum, value) => sum + toCents(value), 0n));
+}
+/** numerator / denominator, rounded half-up away from zero, like `round2`. */
+function roundedRatio(numerator, denominator) {
+    const sign = numerator < 0n ? -1n : 1n;
+    const n = numerator < 0n ? -numerator : numerator;
+    return sign * ((2n * n + denominator) / (2n * denominator));
+}
+/**
+ * Currencies with no minor unit (ISO 4217 exponent 0). Their VAT per
+ * breakdown group (BT-117) is rounded to whole units: 1,234 JPY at 19% is
+ * 234 JPY of VAT, not 234.46, which no one can pay. Until 2026-09-23 it was
+ * computed in hundredths like every other currency; the amounts are still
+ * written with two decimals (234.00), as EN 16931's decimal rules expect.
+ */
+const ZERO_DECIMAL_CURRENCIES = new Set([
+    "BIF", "CLP", "DJF", "GNF", "ISK", "JPY", "KMF", "KRW", "PYG", "RWF", "UGX", "UYI", "VND", "VUV", "XAF", "XOF", "XPF",
+]);
+/** Render an amount for XML: always exactly 2 decimals, no exponent, no `-0`. */
+function totals_formatAmount(value) {
+    const rounded = round2(value);
+    return (rounded === 0 ? 0 : rounded).toFixed(2);
+}
+/**
+ * Round half-up, away from zero, to an arbitrary number of decimals.
+ *
+ * The `toPrecision(15)` step is the same one `round2` uses and for the same
+ * reason: it discards the binary representation error before the rounding
+ * decision, so the caller's decimal literal is what gets rounded.
+ */
+function roundTo(value, decimals) {
+    if (!Number.isFinite(value)) {
+        throw new RangeError(`Cannot round non-finite number: ${value}`);
+    }
+    if (value === 0)
+        return 0;
+    const factor = 10 ** decimals;
+    const sign = value < 0 ? -1 : 1;
+    const scaled = Number((Math.abs(value) * factor).toPrecision(15));
+    return (sign * Math.round(scaled)) / factor;
+}
+/**
+ * Render a quantity or percentage at a fixed number of decimals.
+ *
+ * ⚠ `toFixed` alone is not enough, and this used to use it alone.
+ * `(16.665).toFixed(2)` is `"16.66"` — toFixed works from the binary value, so
+ * it both truncates and disagrees with half-up, which is the exact trap
+ * `round2`'s docblock six lines above warns about. That mattered because the
+ * VAT rate was rendered here while the VAT amount was computed from the
+ * unrounded rate: a rate of 16.665 emitted BT-119 `16.66` against a BT-117
+ * computed at 16.665%, and KoSIT rejected the document under BR-CO-17 and
+ * BR-S-09 once the base was large enough for the discrepancy to clear the
+ * ±0.02 tolerance (about 20,000). The rate is now normalised through
+ * {@link roundTo} before `computeTotals` groups on it, so the two come from one
+ * number, and this function rounds the same way.
+ */
+function totals_formatNumber(value, decimals = 2) {
+    if (!Number.isFinite(value)) {
+        throw new RangeError(`Cannot format non-finite number: ${value}`);
+    }
+    const rounded = roundTo(value, decimals);
+    return (rounded === 0 ? 0 : rounded).toFixed(decimals);
+}
+// Ignore one floating-point step of noise near ordinary eight-place prices.
+// This must never cap precision on metered services with large quantities.
+const PRICE_NOISE_PLACES = 8;
+/**
+ * Render a unit price (BT-146 item net price, BT-147 item price discount,
+ * BT-148 item gross price) at its natural precision, never below two decimals.
+ *
+ * ⚠ These three terms were rendered with `formatAmount` until 0.4.0, which
+ * force-rounds to two decimals. There is no BR-DEC rule capping BT-146 — see
+ * the docblock in `rules-decimals.ts`, which says so explicitly — and per-unit
+ * pricing routinely needs more: per-kilo, per-kWh, per-thousand-impressions.
+ *
+ * The damage was silent rather than loud. `quantity: 10000, unitPrice: 0.0345`
+ * emitted a price of `0.03` beside a correctly computed line total of `345.00`,
+ * so the document said 10000 × 0.03 = 345.00 and the price a human reads was
+ * wrong by 71%. KoSIT *accepts* that document — no EN 16931 rule ties BT-146 to
+ * BT-131 — so nothing downstream would ever have reported it. Our own
+ * `generate → parse → validate` round trip did fail it, with five BR-CO
+ * findings, which is how it surfaced.
+ *
+ * Two decimals is a floor, not a cap: `150` renders `"150.00"` so the common
+ * case is unchanged and every committed fixture is byte-identical.
+ */
+function totals_formatPrice(value) {
+    if (!Number.isFinite(value)) {
+        throw new RangeError(`Cannot format non-finite price: ${value}`);
+    }
+    if (value === 0)
+        return "0.00";
+    // `toFixed` switches to exponent notation at 1e21, and `xs:decimal` has no
+    // exponent form — `formatPrice(1e22)` produced the string "1e+22." before
+    // this guard, which is not a number in any syntax. Refuse loudly rather than
+    // write it: no invoice has a unit price of a sextillion, and a document
+    // carrying that text is rejected by every validator with a message that
+    // points at the wrong thing.
+    if (Math.abs(value) >= 1e21) {
+        throw new RangeError(`Cannot format the price ${value}: it is at or above 1e21, where JavaScript ` +
+            `switches to exponent notation and xs:decimal has no exponent form.`);
+    }
+    // Suppress noise such as 0.1 + 0.2 without losing a genuine ninth
+    // decimal. 10,000,000 × 0.000001234 must still agree with EUR 12.34.
+    const simple = Number(value.toFixed(PRICE_NOISE_PLACES));
+    const price = Math.abs(simple - value) <= Math.abs(value) * Number.EPSILON
+        ? simple : value;
+    // String gives the shortest round-tripping decimal. With the guard
+    // above, only small magnitudes can use scientific notation.
+    const [mantissa, exponent] = String(Math.abs(price)).split("e-");
+    const sign = price < 0 ? "-" : "";
+    if (exponent !== undefined) {
+        return sign + "0." + "0".repeat(Number(exponent) - 1) + mantissa.replace(".", "");
+    }
+    const [whole, decimals = ""] = mantissa.split(".");
+    return sign + whole + "." + decimals.padEnd(2, "0");
+}
+// A caller can leave BT-147 out or compute it as gross - net. Only
+// recognise that exact JS result, never a nearby independent discount.
+// Binary subtraction would write 100.10 - 100 as 0.09999999999999432.
+function derivesPriceDiscount(gross, net, discount) {
+    return gross >= net && (discount === undefined || discount === gross - net);
+}
+// Subtract the exact prices that go on the invoice.
+function totals_formatPriceDiscount(gross, net, discount) {
+    if (discount !== undefined && !derivesPriceDiscount(gross, net, discount))
+        return totals_formatPrice(discount);
+    const a = totals_formatPrice(gross), b = totals_formatPrice(net);
+    const places = Math.max(a.length - a.indexOf("."), b.length - b.indexOf(".")) - 1;
+    const units = (s) => BigInt(s.replace(".", "").padEnd(s.indexOf(".") + places, "0"));
+    const difference = units(a) - units(b);
+    const digits = String(difference < 0n ? -difference : difference).padStart(places + 1, "0");
+    const fraction = digits.slice(-places).replace(/0+$/, "").padEnd(2, "0");
+    return (difference < 0n ? "-" : "") + digits.slice(0, -places) + "." + fraction;
+}
+/** Maximum decimals kept on a quantity. See {@link formatQuantity}. */
+const MAX_QUANTITY_DECIMALS = 12;
+/**
+ * Render a quantity (BT-129 invoiced quantity, BT-149 base quantity) at its
+ * natural precision, never below four decimals.
+ *
+ * ⚠ Until 0.8.x quantities were written with `formatNumber(q, 4)`, while the
+ * totals were computed from the unrounded quantity. `quantity: 3.3333333333`
+ * therefore validated clean and generated `3.3333`, and the document's own
+ * line amounts no longer multiplied out: PEPPOL-EN16931-R120 failed and the
+ * payable amount a reader recomputes drifted (by 0.80 on one fuzzed Stripe
+ * invoice). EN 16931 sets no decimal cap on BT-129, and Stripe's
+ * `quantity_decimal` carries up to twelve, so twelve are kept. Four is the
+ * floor so every committed fixture stays byte-identical.
+ */
+function totals_formatQuantity(value) {
+    if (!Number.isFinite(value)) {
+        throw new RangeError(`Cannot format non-finite quantity: ${value}`);
+    }
+    if (Math.abs(value) >= 1e21) {
+        throw new RangeError(`Cannot format the quantity ${value}: it is at or above 1e21, where JavaScript ` +
+            `switches to exponent notation and xs:decimal has no exponent form.`);
+    }
+    const rounded = roundTo(value, MAX_QUANTITY_DECIMALS);
+    const fixed = (rounded === 0 ? 0 : rounded).toFixed(MAX_QUANTITY_DECIMALS);
+    const [whole, decimals = ""] = fixed.split(".");
+    const trimmed = decimals.replace(/0+$/, "");
+    const kept = trimmed.length < 4 ? decimals.slice(0, 4) : trimmed;
+    return `${whole}.${kept}`;
+}
+/** Categories whose VAT rate is fixed at zero (BR-AE-05, BR-Z-05, BR-E-05, BR-IC-05, BR-G-05). */
+const ZERO_RATE_CATEGORIES = [
+    "Z",
+    "E",
+    "AE",
+    "K",
+    "G",
+];
+/** Category O must not carry a VAT rate at all (BR-O-05). */
+const NO_RATE_CATEGORIES = ["O"];
+/**
+ * Categories whose breakdown must NOT carry a VAT exemption reason
+ * (BR-S-10, BR-Z-10, BR-AF-10, BR-AG-10).
+ *
+ * Exported because `rules-vat.ts` enforces the same list from the other side —
+ * one definition, so a category added to the union cannot be classified
+ * differently by the arithmetic and by the rule that checks it.
+ */
+const REASON_FORBIDDEN_CATEGORIES = [
+    "S",
+    "Z",
+    "L",
+    "M",
+];
+/**
+ * Default BT-120 exemption reason texts. AE/K/G/O have standard wording named
+ * directly in BR-AE-10 / BR-IC-10 / BR-G-10 / BR-O-10; category E deliberately
+ * has none, because the reason depends on which national exemption you claim.
+ */
+const DEFAULT_EXEMPTION_REASONS = {
+    AE: "Reverse charge",
+    K: "Intra-Community supply",
+    G: "Export outside the EU",
+    O: "Not subject to VAT",
+};
+/**
+ * Decimals kept on a VAT rate (BT-119, BT-152, BT-96/BT-103's category rate).
+ *
+ * The rate is rendered with `formatNumber(rate)` — two decimals — so this is
+ * where the *computed* VAT amount has to be pinned as well. Until 0.4.0 it was
+ * not: BT-117 was computed from the caller's unrounded rate while BT-119 was
+ * written truncated, and a rate of 16.665 on a base of 100,000 produced
+ * `RateApplicablePercent 16.66` against `CalculatedAmount 16665.00` — a KoSIT
+ * REJECT under BR-CO-17 and BR-S-09, in both syntaxes.
+ */
+const VAT_RATE_DECIMALS = 2;
+/**
+ * Effective VAT rate for a line: categories with a fixed zero rate ignore a
+ * stray input, and every rate is normalised to the precision it is written at.
+ */
+function totals_effectiveRate(line) {
+    if (NO_RATE_CATEGORIES.includes(line.vatCategory))
+        return undefined;
+    if (ZERO_RATE_CATEGORIES.includes(line.vatCategory))
+        return 0;
+    const rate = line.vatRate ?? 0;
+    return Number.isFinite(rate) ? roundTo(rate, VAT_RATE_DECIMALS) : rate;
+}
+/**
+ * The same normalisation for a document level allowance or charge (BT-96 /
+ * BT-103). BG-20 and BG-21 carry their own category and rate, and the rules
+ * that constrain them (BR-{S,Z,E,AE,IC,G,O}-06/-07) are the exact mirror of
+ * the line rules, so the normalisation must be too — otherwise an allowance
+ * and the line it discounts land in different VAT breakdown groups.
+ */
+function totals_effectiveAllowanceChargeRate(entry) {
+    if (NO_RATE_CATEGORIES.includes(entry.vatCategory))
+        return undefined;
+    if (ZERO_RATE_CATEGORIES.includes(entry.vatCategory))
+        return 0;
+    const rate = entry.vatRate ?? 0;
+    return Number.isFinite(rate) ? roundTo(rate, VAT_RATE_DECIMALS) : rate;
+}
+/** Σ of a line's BG-27 allowances or BG-28 charges, each rounded first. */
+function sumLineAllowanceCharges(entries) {
+    if (!entries || entries.length === 0)
+        return 0;
+    let sum = 0n;
+    for (const entry of entries) {
+        const amount = entry?.amount;
+        if (typeof amount !== "number" || !Number.isFinite(amount))
+            continue;
+        sum += toCents(amount);
+    }
+    return fromCents(sum);
+}
+/**
+ * BT-131 invoice line net amount.
+ *
+ *   BT-131 = BT-129 x (BT-146 / BT-149) − Σ BT-136 + Σ BT-141
+ *
+ * i.e. quantity times the unit price scaled by the price base quantity, less
+ * the line allowances, plus the line charges. Rounded half-up at the end, once:
+ * EN 16931 rounds the line amount, not its constituents, which is why a line
+ * discount of 33.333% on 100.00 produces 66.67 and not 66.66.
+ */
+function lineNetAmount(line) {
+    const base = line.baseQuantity ?? 1;
+    if (base === 0) {
+        throw new RangeError(`Line ${line.id}: baseQuantity (BT-149) must not be zero.`);
+    }
+    const gross = (line.quantity * line.unitPrice) / base;
+    const allowances = sumLineAllowanceCharges(line.allowances);
+    const charges = sumLineAllowanceCharges(line.charges);
+    return fromCents(toCents(round2(gross - allowances + charges)));
+}
+/** Σ BT-92 or Σ BT-99 over the document level entries, each rounded first. */
+function sumDocumentAllowanceCharges(entries) {
+    if (!entries || entries.length === 0)
+        return 0;
+    let sum = 0n;
+    for (const entry of entries) {
+        const amount = entry?.amount;
+        if (typeof amount !== "number" || !Number.isFinite(amount))
+            continue;
+        sum += toCents(amount);
+    }
+    return fromCents(sum);
+}
+/** The (category, rate) pair a line or a document allowance/charge belongs to. */
+const groupKey = (category, rate) => `${category}|${rate ?? ""}`;
+/**
+ * Compute BG-22 document totals and the BG-23 VAT breakdown.
+ *
+ * Arithmetic, in the order the BR-CO rules require it:
+ *   BT-131 per line, rounded to 2dp, net of BG-27 allowances and BG-28 charges
+ *   BT-106 = Σ BT-131                                       (BR-CO-10)
+ *   BT-107 = Σ BT-92  (document allowances)                 (BR-CO-11)
+ *   BT-108 = Σ BT-99  (document charges)                    (BR-CO-12)
+ *   BT-109 = BT-106 − BT-107 + BT-108                       (BR-CO-13)
+ *   BT-116 per (category, rate) = Σ BT-131 − Σ BT-92 + Σ BT-99 in that group
+ *                                                           (BR-S-08 and siblings)
+ *   BT-117 = round2(BT-116 x BT-119 / 100)                  (BR-CO-17)
+ *   BT-110 = Σ BT-117                                       (BR-CO-14)
+ *   BT-112 = BT-109 + BT-110                                (BR-CO-15)
+ *   BT-115 = BT-112 − BT-113 + BT-114                       (BR-CO-16)
+ *
+ * A document allowance and a document charge in the same (category, rate) group
+ * net against each other inside BT-116; they do *not* cancel in BT-107/BT-108,
+ * which stay separate sums. That asymmetry is deliberate in the standard: the
+ * two totals are disclosures, the breakdown is the tax base.
+ */
+function totals_computeTotals(inv) {
+    const lineNetAmounts = inv.lines.map(lineNetAmount);
+    const lineExtensionAmount = sumAmounts(lineNetAmounts);
+    const allowanceTotalAmount = sumDocumentAllowanceCharges(inv.allowances);
+    const chargeTotalAmount = sumDocumentAllowanceCharges(inv.charges);
+    const taxExclusiveAmount = sumAmounts([
+        lineExtensionAmount,
+        -allowanceTotalAmount,
+        chargeTotalAmount,
+    ]);
+    // Group by (category, rate). Insertion order is preserved, and lines are
+    // visited before document allowances and charges, so the breakdown comes out
+    // in the order the categories first appear on the invoice.
+    const groups = new Map();
+    const add = (category, rate, amount) => {
+        const key = groupKey(category, rate);
+        const existing = groups.get(key);
+        if (existing)
+            existing.taxable += toCents(amount);
+        else
+            groups.set(key, { category, rate, taxable: toCents(amount) });
+    };
+    for (const [index, line] of inv.lines.entries()) {
+        add(line.vatCategory, totals_effectiveRate(line), lineNetAmounts[index] ?? 0);
+    }
+    for (const entry of inv.allowances ?? []) {
+        if (!entry)
+            continue;
+        const amount = typeof entry.amount === "number" && Number.isFinite(entry.amount)
+            ? round2(entry.amount)
+            : 0;
+        add(entry.vatCategory, totals_effectiveAllowanceChargeRate(entry), -amount);
+    }
+    for (const entry of inv.charges ?? []) {
+        if (!entry)
+            continue;
+        const amount = typeof entry.amount === "number" && Number.isFinite(entry.amount)
+            ? round2(entry.amount)
+            : 0;
+        add(entry.vatCategory, totals_effectiveAllowanceChargeRate(entry), amount);
+    }
+    const wholeUnits = ZERO_DECIMAL_CURRENCIES.has(String(inv.currency ?? "").trim().toUpperCase());
+    const subtotals = [...groups.values()].map((group) => {
+        // The rate is normalised to VAT_RATE_DECIMALS (2), so rate x 100 is an
+        // integer and taxable x rate / 100 is one exact ratio over 10,000 (in
+        // cents), or over 1,000,000 (in whole units, then back to cents).
+        const rate = BigInt(Math.round((group.rate ?? 0) * 100));
+        const taxAmount = fromCents(wholeUnits
+            ? roundedRatio(group.taxable * rate, 1000000n) * 100n
+            : roundedRatio(group.taxable * rate, 10000n));
+        const reason = inv.vatExemptionReasons?.[group.category] ??
+            DEFAULT_EXEMPTION_REASONS[group.category];
+        const reasonCode = inv.vatExemptionReasonCodes?.[group.category];
+        const subtotal = {
+            category: group.category,
+            taxableAmount: fromCents(group.taxable),
+            taxAmount,
+        };
+        if (group.rate !== undefined)
+            subtotal.rate = group.rate;
+        // BR-S-10, BR-Z-10, BR-AF-10 and BR-AG-10 forbid an exemption reason on
+        // the breakdowns for S, Z, L and M — the four categories where tax is
+        // actually charged (or, for Z, charged at nothing), and so nothing is
+        // exempt and there is nothing to explain.
+        if (!REASON_FORBIDDEN_CATEGORIES.includes(group.category)) {
+            if (reason)
+                subtotal.exemptionReason = reason;
+            if (reasonCode)
+                subtotal.exemptionReasonCode = reasonCode;
+        }
+        return subtotal;
+    });
+    const taxAmount = sumAmounts(subtotals.map((subtotal) => subtotal.taxAmount));
+    const taxInclusiveAmount = sumAmounts([taxExclusiveAmount, taxAmount]);
+    const paidAmount = typeof inv.paidAmount === "number" && Number.isFinite(inv.paidAmount)
+        ? round2(inv.paidAmount)
+        : 0;
+    const roundingAmount = typeof inv.roundingAmount === "number" && Number.isFinite(inv.roundingAmount)
+        ? round2(inv.roundingAmount)
+        : 0;
+    const payableAmount = sumAmounts([
+        taxInclusiveAmount,
+        -paidAmount,
+        roundingAmount,
+    ]);
+    return {
+        lineNetAmounts,
+        lineExtensionAmount,
+        allowanceTotalAmount,
+        chargeTotalAmount,
+        taxExclusiveAmount,
+        taxAmount,
+        taxInclusiveAmount,
+        paidAmount,
+        roundingAmount,
+        payableAmount,
+        subtotals,
+    };
+}
+
 ;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/xml-parse.js
 /**
  * Minimal, hardened XML reader for the UBL subset.
@@ -61979,8 +62457,13 @@ function attr(el, local, namespace = "") {
     }
     return undefined;
 }
-const NAME_START = /[A-Za-z_]/;
-const NAME_CHAR = /[A-Za-z0-9._\-]/;
+// XML 1.0 (fifth edition) NCName. A qualified name can have one colon
+// between two such names. The sticky matcher consumes only the next name.
+const startChars = "[A-Z_a-z\\u00C0-\\u00D6\\u00D8-\\u00F6\\u00F8-\\u02FF\\u0370-\\u037D\\u037F-\\u1FFF\\u200C-\\u200D\\u2070-\\u218F\\u2C00-\\u2FEF\\u3001-\\uD7FF\\uF900-\\uFDCF\\uFDF0-\\uFFFD\\u{10000}-\\u{EFFFF}]";
+const ncName = new RegExp(startChars + "(?:" + startChars + "|[.0-9\\u00B7\\u0300-\\u036F\\u203F-\\u2040-])*", "uy");
+const xmlSpace = /[ \t\r\n]/;
+const nonSpace = /[^ \t\r\n]/;
+const declaration = /^xml[ \t\r\n]+version[ \t\r\n]*=[ \t\r\n]*(['"])1\.[01]\1(?:[ \t\r\n]+encoding[ \t\r\n]*=[ \t\r\n]*(['"])[A-Za-z][A-Za-z0-9._-]*\2)?(?:[ \t\r\n]+standalone[ \t\r\n]*=[ \t\r\n]*(['"])(?:yes|no)\3)?[ \t\r\n]*$/;
 /**
  * Characters XML 1.0 does not permit at all. They cannot be escaped, so a
  * document containing one is not well-formed however it was produced. Checked
@@ -61988,7 +62471,7 @@ const NAME_CHAR = /[A-Za-z0-9._\-]/;
  * character reference to a control character would land.
  */
 // eslint-disable-next-line no-control-regex
-const ILLEGAL_XML_CHARS = /[\x00-\x08\x0B\x0C\x0E-\x1F￾￿]/;
+const ILLEGAL_XML_CHARS = /[\ud800-\udfff\x00-\x08\x0B\x0C\x0E-\x1F￾￿]/u;
 const XMLNS_URI = "http://www.w3.org/2000/xmlns/";
 const XML_URI = "http://www.w3.org/XML/1998/namespace";
 /** A namespace map with no prototype at all — see {@link Frame.nsMap}. */
@@ -62068,35 +62551,25 @@ function xml_parse_parseXml(source, limits = {}) {
     const fail = (code, message) => {
         throw new XmlSyntaxError(code, `${message} (at character ${i})`);
     };
+    const readPart = () => {
+        ncName.lastIndex = i;
+        if (!ncName.test(source))
+            fail("xml_bad_name", "Expected an XML name");
+        i = ncName.lastIndex;
+    };
     const readName = () => {
         const start = i;
-        if (i >= source.length || !NAME_START.test(source[i])) {
-            fail("xml_bad_name", "Expected an element or attribute name");
-        }
-        i += 1;
-        let colons = 0;
-        while (i < source.length) {
-            const ch = source[i];
-            if (ch === ":") {
-                colons += 1;
-                if (colons > 1) {
-                    fail("xml_bad_name", "A qualified name may contain at most one colon");
-                }
-                i += 1;
-                if (i >= source.length || !NAME_START.test(source[i])) {
-                    fail("xml_bad_name", "Expected a local name after the namespace prefix");
-                }
-                i += 1;
-                continue;
-            }
-            if (!NAME_CHAR.test(ch))
-                break;
-            i += 1;
+        readPart();
+        if (source[i] === ":") {
+            i++;
+            readPart();
+            if (source[i] === ":")
+                fail("xml_bad_name", "A qualified name may contain at most one colon");
         }
         return source.slice(start, i);
     };
     const skipSpace = () => {
-        while (i < source.length && /[\s]/.test(source[i]))
+        while (i < source.length && xmlSpace.test(source[i]))
             i += 1;
     };
     const decode = (raw, where) => {
@@ -62113,7 +62586,7 @@ function xml_parse_parseXml(source, limits = {}) {
         if (lt < 0) {
             // Trailing text after the last tag.
             const rest = source.slice(i);
-            if (rest.trim() !== "") {
+            if (nonSpace.test(rest)) {
                 fail("xml_text_outside_root", "Text after the root element");
             }
             break;
@@ -62122,11 +62595,13 @@ function xml_parse_parseXml(source, limits = {}) {
             const raw = source.slice(i, lt);
             const frame = current();
             if (!frame) {
-                if (raw.trim() !== "") {
+                if (nonSpace.test(raw)) {
                     fail("xml_text_outside_root", "Text outside the root element");
                 }
             }
             else {
+                if (raw.includes("]]>"))
+                    fail("xml_bad_text", "Escape the closing CDATA delimiter in ordinary text");
                 frame.text.push(decode(raw, `The content of <${frame.el.qname}>`));
             }
             i = lt;
@@ -62191,10 +62666,19 @@ function xml_parse_parseXml(source, limits = {}) {
             if (end < 0) {
                 fail("xml_unterminated_pi", "Unterminated processing instruction");
             }
+            const start = i;
+            i += 2;
+            readPart();
+            const target = source.slice(start + 2, i);
+            if (i !== end && !xmlSpace.test(source[i]))
+                fail("xml_bad_pi", "Separate the instruction name and its data with whitespace");
+            if (target.toLowerCase() === "xml" &&
+                (start !== (source.charCodeAt(0) === 0xfeff ? 1 : 0) || !declaration.test(source.slice(start + 2, end))))
+                fail("xml_bad_declaration", "Put one XML declaration at the start of the file, with version 1.0 or 1.1 first");
             // Processing instructions are skipped, never acted on. A stylesheet PI in
             // particular must not cause this library to fetch anything. Skipped is
             // not unchecked: the same characters are forbidden here as in text.
-            if (ILLEGAL_XML_CHARS.test(source.slice(i + 2, end))) {
+            if (ILLEGAL_XML_CHARS.test(source.slice(start + 2, end))) {
                 fail("xml_illegal_character", "A processing instruction contains a control character that XML 1.0 does not permit");
             }
             i = end + 2;
@@ -62236,6 +62720,7 @@ function xml_parse_parseXml(source, limits = {}) {
         const rawAttrs = [];
         let selfClosing = false;
         for (;;) {
+            const beforeSpace = i;
             skipSpace();
             if (i >= source.length)
                 fail("xml_unterminated_tag", "Unterminated start tag");
@@ -62248,6 +62733,8 @@ function xml_parse_parseXml(source, limits = {}) {
                 i += 2;
                 break;
             }
+            if (beforeSpace === i)
+                fail("xml_bad_attribute", "Separate XML attributes with whitespace");
             const aname = readName();
             skipSpace();
             if (source[i] !== "=") {
@@ -62299,6 +62786,10 @@ function xml_parse_parseXml(source, limits = {}) {
             if (isPrefixed && a.value === "") {
                 fail("xml_bad_namespace", `Cannot undeclare the prefix ${prefix}`);
             }
+            if (prefix === "xmlns" || a.value === XMLNS_URI || (prefix === "xml") !== (a.value === XML_URI))
+                fail("xml_bad_namespace", "The xml and xmlns namespace bindings are reserved");
+            if (/[ \r\n\t]/.test(a.value))
+                fail("xml_bad_namespace", "Namespace names cannot contain spaces");
             nsMap[prefix] = a.value;
         }
         const resolve = (name, forAttribute) => {
@@ -62310,8 +62801,11 @@ function xml_parse_parseXml(source, limits = {}) {
             }
             const prefix = name.slice(0, colon);
             const local = name.slice(colon + 1);
-            if (prefix === "xmlns")
+            if (prefix === "xmlns") {
+                if (!forAttribute)
+                    fail("xml_bad_namespace", "Only namespace declarations can use the xmlns prefix");
                 return [XMLNS_URI, local];
+            }
             const uri = nsMap[prefix];
             if (uri === undefined) {
                 fail("xml_unbound_prefix", `The namespace prefix "${prefix}" is used but never declared`);
@@ -62408,7 +62902,7 @@ function xml_parse_parseXml(source, limits = {}) {
 function closeFrame(frame) {
     const text = frame.text.join("");
     if (frame.el.children.length > 0) {
-        if (text.trim() !== "") {
+        if (nonSpace.test(text)) {
             throw new XmlSyntaxError("xml_mixed_content", `<${frame.el.qname}> holds both child elements and text ("${text.trim().slice(0, 40)}"). ` +
                 `UBL never mixes the two, so this parser refuses the document rather than ` +
                 `guessing which of the two carries the value.`);
@@ -62475,7 +62969,7 @@ function resolveEntity(name, where) {
     if (Object.hasOwn(PREDEFINED, name))
         return PREDEFINED[name];
     if (name.startsWith("#")) {
-        const hex = name[1] === "x" || name[1] === "X";
+        const hex = name[1] === "x";
         const digits = hex ? name.slice(2) : name.slice(1);
         if (digits === "" || !/^[0-9a-fA-F]+$/.test(digits) || (!hex && !/^[0-9]+$/.test(digits))) {
             throw new XmlSyntaxError("xml_bad_character_reference", `${where} contains the malformed character reference "&${name};".`);
@@ -62502,6 +62996,318 @@ function firstChild(el, namespace, local) {
 /** Every child element with this namespace and local name, in document order. */
 function childrenNamed(el, namespace, local) {
     return el.children.filter((c) => c.local === local && c.namespace === namespace);
+}
+
+;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/amount-correction.js
+
+
+function decimal(value, digits) {
+    const sign = value < 0n ? "-" : "";
+    const s = (value < 0n ? -value : value).toString().padStart(digits + 1, "0");
+    return sign + s.slice(0, -digits) + "." + s.slice(-digits);
+}
+// Do not suggest a change when the operands were missing, malformed, or
+// already agree at the precision of the calculation.
+function compareAmounts(currency, bt, pair, index) {
+    if (!pair || bt.startsWith("BG-") || typeof currency !== "string" || !/^[A-Z]{3}$/.test(currency))
+        return {};
+    const { actual, expected, digits } = pair;
+    if (actual === expected)
+        return {};
+    return { correction: {
+            bt: bt, currency, reviewRequired: true,
+            actual: decimal(actual, digits), expected: decimal(expected, digits),
+            difference: decimal(actual - expected, digits),
+            ...(index === undefined ? {} : { index }),
+        } };
+}
+function compareTotals(currency, bt, actual, expected, index) {
+    if (actual === undefined || ![actual, expected].every(n => Number.isFinite(n) && Math.abs(n) <= MAX_MONETARY_AMOUNT)
+        || round2(actual) !== actual)
+        return {};
+    const cents = (value) => BigInt(Math.round(round2(value) * 100));
+    return compareAmounts(currency, bt, { actual: cents(actual), expected: cents(expected), digits: 2 }, index);
+}
+// A rule may still diagnose an inconsistent total after the reader had to
+// skip a bad value. Never turn the resulting fallback into an instruction.
+function unsafeOperands(inv, findings) {
+    if (findings.some(f => f.field === "BT-5" ||
+        /^(?:ATW-(?:XSD-|INPUT-TYPE|NUMBER-|AMOUNT-OUT|DECLARED-TOTAL)|BR-DEC-|UBL-DT-|CII-DT-)/.test(f.rule) ||
+        (Array.isArray(f.field) && f.field.includes("BT-5") && f.severity === "fatal")))
+        return true;
+    const money = (v) => Number.isFinite(v) && Math.abs(v) <= MAX_MONETARY_AMOUNT && round2(v) === v;
+    const optionalMoney = (v) => v === undefined || money(v);
+    const finite = (v) => v === undefined || Number.isFinite(v);
+    const adjustments = (entries) => entries === undefined ||
+        (Array.isArray(entries) && entries.every(e => money(e?.amount) && optionalMoney(e.baseAmount) && finite(e.percentage)));
+    if (!optionalMoney(inv.paidAmount) || !optionalMoney(inv.roundingAmount) ||
+        !adjustments(inv.allowances) || !adjustments(inv.charges) || !Array.isArray(inv.lines) ||
+        inv.lines.some(line => !Number.isFinite(line?.quantity) || !Number.isFinite(line.unitPrice) ||
+            !finite(line.baseQuantity) || line.baseQuantity === 0 || !finite(line.vatRate) ||
+            !finite(line.priceDiscount) || !finite(line.grossUnitPrice) ||
+            !adjustments(line.allowances) || !adjustments(line.charges)))
+        return true;
+    const t = inv.declaredTotals;
+    if (!t)
+        return false;
+    if (t.defects?.length || t.overPrecise?.length || ![t.taxInclusiveAmount, t.taxExclusiveAmount, t.taxAmount,
+        t.lineExtensionAmount, t.allowanceTotalAmount, t.chargeTotalAmount, t.payableAmount].every(optionalMoney))
+        return true;
+    if (t.lineNetAmounts !== undefined && (!Array.isArray(t.lineNetAmounts) ||
+        t.lineNetAmounts.length !== inv.lines.length || inv.lines.some((_, i) => !money(t.lineNetAmounts[i]))))
+        return true;
+    return t.subtotals !== undefined && (!Array.isArray(t.subtotals) ||
+        t.subtotals.some(group => !group || !money(group.taxableAmount) || !money(group.taxAmount) || !finite(group.rate)));
+}
+function withholdAmounts(findings) {
+    for (const finding of findings) {
+        if (finding.correction) {
+            delete finding.correction;
+            delete finding.example;
+        }
+    }
+}
+// Some profiles have no schema pass. Check the original siblings before
+// trusting the reader, which maps repeated scalar elements to a single value.
+// Only a separately declared, unambiguous UBL accounting VAT amount
+// may use another currency. Never include it in invoice arithmetic.
+function invoiceTaxTotal(root, currency, secondary) {
+    const cac = "urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2";
+    const cbc = "urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2";
+    const totals = childrenNamed(root, cac, "TaxTotal");
+    const stated = childrenNamed(root, cbc, "TaxCurrencyCode");
+    if (!secondary && !stated.length && totals.length === 1)
+        return { primary: totals[0] };
+    if (totals.length !== 2 || !secondary || secondary === currency || !/^[A-Z]{3}$/.test(secondary) ||
+        stated.length !== 1 || stated[0].text.trim() !== secondary)
+        return;
+    const primary = totals.find(t => childrenNamed(t, cac, "TaxSubtotal").length);
+    const other = totals.find(t => t !== primary);
+    if (!primary || !other || other.children.length !== 1)
+        return;
+    const second = childrenNamed(other, cbc, "TaxAmount")[0];
+    const first = childrenNamed(primary, cbc, "TaxAmount");
+    if (!second || second.children.length || attr(second, "currencyID") !== secondary ||
+        !/^-?\d+(?:\.\d{1,2})?$/.test(second.text.trim()) ||
+        first.length !== 1 || attr(first[0], "currencyID") !== currency)
+        return;
+    return { primary, second };
+}
+function ambiguousSource(node, inv) {
+    const tax = invoiceTaxTotal(node, inv.currency, inv.vatAccountingCurrency);
+    if (inv.vatAccountingCurrency && (!tax?.second || Number(tax.second.text) !== inv.taxAmountInAccountingCurrency))
+        return true;
+    return ambiguousNode(node, inv.currency, tax?.second);
+}
+function ambiguousNode(node, currency, secondary) {
+    if (node === secondary)
+        return false;
+    // Normalising a long decimal can collapse distinct rates to one Number.
+    if ((node.local === "Percent" || node.local === "RateApplicablePercent") &&
+        !/^[+-]?\d{1,4}(?:\.\d{1,8}0*)?$/.test(node.text.trim()))
+        return true;
+    const code = attr(node, "currencyID");
+    if (code !== undefined && code !== currency)
+        return true;
+    let seen;
+    for (const child of node.children) {
+        if (/Amount$|Quantity$|Percent$|^(LegalMonetaryTotal|SpecifiedTradeSettlementHeaderMonetarySummation)$/.test(child.local)) {
+            seen ??= new Set();
+            if (seen.has(child.local))
+                return true;
+            seen.add(child.local);
+        }
+        if (ambiguousNode(child, currency, secondary))
+            return true;
+    }
+    return false;
+}
+// Show the consequences of verified VAT changes only when every total
+// reconciles before that change. Two rules can report the same VAT group.
+function reviewDependencies(inv, findings, xml, root) {
+    const flagged = new Map();
+    for (const { correction: c } of findings) {
+        if (!c)
+            continue;
+        const slots = flagged.get(c.bt) ?? new Set();
+        slots.add(c.index);
+        flagged.set(c.bt, slots);
+    }
+    const inputs = {
+        "BT-131": ["BT-146", "BT-136", "BT-141"],
+        "BT-106": ["BT-131"], "BT-107": ["BT-92"], "BT-108": ["BT-99"],
+        "BT-116": ["BT-131", "BT-92", "BT-99"], "BT-117": ["BT-116"],
+        "BT-109": ["BT-106", "BT-107", "BT-108"], "BT-110": ["BT-117"],
+        "BT-112": ["BT-109", "BT-110"], "BT-115": ["BT-112"],
+    };
+    for (const f of findings) {
+        const c = f.correction;
+        if (!c)
+            continue;
+        // Walk through unflagged intermediates. An internally consistent gross
+        // total can still depend on a disputed tax group. Limit line and group
+        // comparisons to the same source index where the relation is one-to-one.
+        const pending = [...(inputs[c.bt] ?? [])];
+        const blockers = [];
+        const visited = new Set();
+        for (const bt of pending) {
+            if (visited.has(bt))
+                continue;
+            visited.add(bt);
+            const local = (c.bt === "BT-117" && bt === "BT-116") || (c.bt === "BT-131" && bt === "BT-146");
+            const slots = flagged.get(bt);
+            if (slots && (!local || c.index === undefined || slots.has(undefined) || slots.has(c.index)))
+                blockers.push(bt);
+            else
+                pending.push(...(inputs[bt] ?? []));
+        }
+        if (!blockers.length)
+            continue;
+        c.recheckAfter = blockers;
+        delete f.example;
+        f.fix = "Check " + blockers.join(", ") + " against the source records first. Export and recheck before changing this amount.";
+    }
+    const t = inv.declaredTotals;
+    if (!xml || !t?.subtotals?.length)
+        return;
+    const issues = findings.filter(f => f.severity !== "information");
+    if (root && issues.length === 1 && issues[0]?.rule === "PEPPOL-EN16931-R120") {
+        previewLine(inv, root, issues[0]);
+        return;
+    }
+    const changes = new Map();
+    const basis = issues[0]?.correction?.bt === "BT-116";
+    for (const { correction: c } of issues) {
+        if (c?.bt !== (basis ? "BT-116" : "BT-117") || c.index === undefined ||
+            t.subtotals[c.index]?.[basis ? "taxableAmount" : "taxAmount"] !== Number(c.actual))
+            return;
+        const prior = changes.get(c.index);
+        if (prior && prior.expected !== c.expected)
+            return;
+        changes.set(c.index, c);
+    }
+    if (!changes.size)
+        return;
+    if (t.taxAmount === undefined || t.taxExclusiveAmount === undefined ||
+        t.taxInclusiveAmount === undefined || t.payableAmount === undefined)
+        return;
+    const cents = (v) => BigInt(Math.round(v * 100));
+    const vat = cents(t.taxAmount), gross = cents(t.taxInclusiveAmount), due = cents(t.payableAmount);
+    if (t.subtotals.reduce((sum, g) => sum + cents(g.taxAmount), 0n) !== vat ||
+        cents(t.taxExclusiveAmount) + vat !== gross ||
+        gross - cents(inv.paidAmount ?? 0) + cents(inv.roundingAmount ?? 0) !== due)
+        return;
+    let delta = 0n;
+    const groupVat = new Map();
+    let baseChange = 0n;
+    for (const [i, c] of changes) {
+        const diff = cents(Number(c.expected)) - cents(Number(c.actual));
+        if (!basis) {
+            delta += diff;
+            continue;
+        }
+        // Only redistribute an unchanged net amount across standard VAT rates.
+        // If computing a new tax would require a rounding decision, defer.
+        const g = t.subtotals[i];
+        if (g.category !== "S" || g.rate === undefined || !Number.isSafeInteger(g.rate) ||
+            g.rate <= 0 || g.rate > 100 || g.taxAmount === undefined)
+            return;
+        baseChange += diff;
+        const product = cents(Number(c.expected)) * BigInt(g.rate);
+        if (product % 100n !== 0n)
+            return;
+        groupVat.set(i, decimal(product / 100n, 2));
+        delta += product / 100n - cents(g.taxAmount);
+    }
+    if (baseChange !== 0n || (basis && t.subtotals.reduce((sum, g) => sum + cents(g.taxableAmount), 0n) !== cents(t.taxExclusiveAmount)))
+        return;
+    const limit = cents(MAX_MONETARY_AMOUNT);
+    if ([vat, gross, due].some(v => v + delta > limit || v + delta < -limit))
+        return;
+    const preview = { vat: decimal(vat + delta, 2), includingVat: decimal(gross + delta, 2), due: decimal(due + delta, 2) };
+    for (const f of issues) {
+        const tax = groupVat.get(f.correction.index);
+        if (tax)
+            f.correction.groupVatIfConfirmed = tax;
+        f.correction.totalsIfConfirmed = preview;
+        f.fix = `Confirm each taxable amount and rate first.${tax ? " At the stated rate, this group would have VAT of " + tax + " " + inv.currency + "." : ""} If all flagged VAT changes are correct, recalculate once in the source system. Check total VAT ${preview.vat}, total with VAT ${preview.includingVat} and amount due ${preview.due} ${inv.currency}. Keep payments and rounding unchanged.${inv.vatAccountingCurrency ? " Verify the converted VAT separately against the accounting record." : ""} Export and recheck.`;
+    }
+}
+// One discrepant line can leave an internally consistent chain of stale
+// figures. Reconstruct it in cents only when every old figure reconciles.
+// The caller still has to establish whether the input or the total is wrong.
+function previewLine(inv, root, finding) {
+    const c = finding.correction, t = inv.declaredTotals;
+    if (!c || c.index === undefined || t?.syntax !== "ubl" || root.local !== "Invoice" ||
+        inv.invoiceTypeCode !== "380" || inv.vatAccountingCurrency || inv.allowances?.length ||
+        inv.charges?.length || t.allowanceTotalAmount !== undefined || t.chargeTotalAmount !== undefined ||
+        !t.lineNetAmounts || !t.subtotals || t.taxAmount === undefined || t.taxInclusiveAmount === undefined ||
+        t.payableAmount === undefined || t.lineExtensionAmount === undefined ||
+        t.taxExclusiveAmount !== t.lineExtensionAmount || t.lineNetAmounts[c.index] !== Number(c.actual))
+        return;
+    const cac = "urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2";
+    const cbc = "urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2";
+    const nodes = childrenNamed(root, cac, "InvoiceLine");
+    if (nodes.length !== inv.lines.length)
+        return;
+    const cents = (v) => BigInt(Math.round(v * 100));
+    const limit = cents(MAX_MONETARY_AMOUNT);
+    const bases = new Map();
+    let net = 0n;
+    for (const [i, line] of inv.lines.entries()) {
+        const rate = line.vatRate, value = t.lineNetAmounts[i];
+        if (line.vatCategory !== "S" || rate === undefined || !Number.isSafeInteger(rate) ||
+            rate <= 0 || rate > 100 || value === undefined || value < 0 || line.baseQuantity !== undefined ||
+            line.allowances?.length || line.charges?.length || line.grossUnitPrice !== undefined ||
+            line.priceDiscount !== undefined)
+            return;
+        const node = nodes[i];
+        const prices = childrenNamed(node, cac, "Price");
+        if (prices.length !== 1 || childrenNamed(prices[0], cac, "AllowanceCharge").length)
+            return;
+        const price = childrenNamed(prices[0], cbc, "PriceAmount")[0]?.text.trim();
+        const qty = childrenNamed(node, cbc, "InvoicedQuantity")[0]?.text.trim();
+        if (!price || !qty || !/^\d{1,12}(?:\.\d{1,2})?$/.test(price) ||
+            !/^\d{1,12}(?:\.\d{1,6})?$/.test(qty) || line.quantity <= 0 || line.unitPrice <= 0)
+            return;
+        const amount = cents(value);
+        const product = cents(line.unitPrice) * BigInt(qty.replace(".", ""));
+        const divisor = 10n ** BigInt(qty.split(".")[1]?.length ?? 0);
+        if (product % divisor !== 0n || product / divisor > limit ||
+            product / divisor !== (i === c.index ? cents(Number(c.expected)) : amount))
+            return;
+        bases.set(rate, (bases.get(rate) ?? 0n) + amount);
+        net += amount;
+    }
+    const rate = inv.lines[c.index].vatRate;
+    let vat = 0n;
+    for (const group of t.subtotals) {
+        if (group.category !== "S" || group.rate === undefined || group.taxableAmount === undefined ||
+            group.taxAmount === undefined || bases.get(group.rate) !== cents(group.taxableAmount) ||
+            (cents(group.taxableAmount) * BigInt(group.rate) + 50n) / 100n !== cents(group.taxAmount))
+            return;
+        bases.delete(group.rate);
+        vat += cents(group.taxAmount);
+    }
+    const paid = cents(inv.paidAmount ?? 0), rounding = cents(inv.roundingAmount ?? 0);
+    if (bases.size || cents(t.lineExtensionAmount) !== net || cents(t.taxAmount) !== vat ||
+        cents(t.taxInclusiveAmount) !== net + vat || cents(t.payableAmount) !== net + vat - paid + rounding)
+        return;
+    const group = t.subtotals.find(g => g.rate === rate);
+    const delta = cents(Number(c.expected)) - cents(Number(c.actual));
+    const base = cents(group.taxableAmount) + delta;
+    const product = base * BigInt(rate);
+    if (product % 100n !== 0n)
+        return;
+    net += delta;
+    vat += product / 100n - cents(group.taxAmount);
+    const gross = net + vat, due = gross - paid + rounding;
+    if (gross > limit || due > limit || due < 0n)
+        return;
+    c.groupTaxableIfConfirmed = decimal(base, 2);
+    c.groupVatIfConfirmed = decimal(product / 100n, 2);
+    const next = c.totalsIfConfirmed = { excludingVat: decimal(net, 2), vat: decimal(vat, 2), includingVat: decimal(gross, 2), due: decimal(due, 2) };
+    finding.fix = `Check the quantity, price, VAT rate and any discounts or charges against the order and delivery record. Only if these inputs are confirmed, recalculate the line and export again. Check net ${next.excludingVat}, VAT ${next.vat}, gross ${next.includingVat} and due ${next.due} ${c.currency}. Keep verified payments and rounding unchanged.`;
 }
 
 ;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/xmp.js
@@ -65085,6 +65891,904 @@ function extractFacturX(bytes, limits = {}) {
     return result;
 }
 
+;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/codelists/invoice-type.js
+/**
+ * GENERATED FILE — do not edit by hand.
+ *
+ * Source:  ConnectingEurope/eInvoicing-EN16931
+ *          ubl/schematron/codelist/EN16931-UBL-codes.sch
+ * Ref:     validation-1.3.16
+ * Lists:   BR-CL-01 (UNTDID 1001, invoice subset), BR-CL-01 (UNTDID 1001, credit-note subset)
+ * Emitted: 2026-08-10 by scripts/build-codelists.mjs
+ *
+ * This is the same artefact the KoSIT validator evaluates, so a BR-CL finding
+ * here and a BR-CL finding from KoSIT are drawn from one source of truth.
+ * Regenerate with: node scripts/build-codelists.mjs
+ */
+/**
+ * UNTDID 1001 document type codes admissible on an EN 16931 *invoice* (BT-3).
+ *
+ * This is the invoice half of BR-CL-01. The credit-note half is
+ * `CREDIT_NOTE_TYPE_CODES_CL`: in UBL a credit note is a separate
+ * `CreditNote` document with its own `cbc:CreditNoteTypeCode`, so the two
+ * lists are never interchangeable on one document.
+ *
+ * 50 codes.
+ */
+const INVOICE_TYPE_CODES = Object.freeze([
+    "71", "80", "81", "82", "84", "102", "130", "202", "203", "204", "211",
+    "218", "219", "295", "325", "326", "331", "380", "382", "383", "384",
+    "385", "386", "387", "388", "389", "390", "393", "394", "395", "456",
+    "457", "471", "472", "473", "500", "501", "527", "553", "575", "623",
+    "633", "751", "780", "817", "870", "875", "876", "877", "935",
+]);
+/** Membership lookup for {@link INVOICE_TYPE_CODES}. */
+const INVOICE_TYPE_CODES_SET = new Set(INVOICE_TYPE_CODES);
+/**
+ * UNTDID 1001 document type codes admissible on an EN 16931 *credit note*
+ * (`cbc:CreditNoteTypeCode`). Present for completeness and for validating
+ * existing documents; this build does not generate credit notes.
+ *
+ * 13 codes.
+ */
+const CREDIT_NOTE_TYPE_CODES_CL = Object.freeze([
+    "81", "83", "261", "262", "296", "308", "381", "396", "420", "458", "502",
+    "503", "532",
+]);
+/** Membership lookup for {@link CREDIT_NOTE_TYPE_CODES_CL}. */
+const CREDIT_NOTE_TYPE_CODES_CL_SET = new Set(CREDIT_NOTE_TYPE_CODES_CL);
+
+;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/document-type.js
+/**
+ * What kind of document BT-3 asks for.
+ *
+ * EN 16931 has one semantic model and two document types on top of it. Which
+ * one you are looking at is decided by a single business term — BT-3, the
+ * document type code from UNTDID 1001 — and the two syntaxes disagree about
+ * what that means structurally:
+ *
+ *   - **UBL** splits the type code across two elements on two different root
+ *     elements. `cbc:InvoiceTypeCode` lives on `ubl:Invoice`; a credit note is
+ *     a separate `ubl:CreditNote` document, in its own namespace, carrying
+ *     `cbc:CreditNoteTypeCode` and `cac:CreditNoteLine` /
+ *     `cbc:CreditedQuantity`. Putting `381` on an `ubl:Invoice` is not a credit
+ *     note — it is a document the EN 16931 schematron rejects under BR-CL-01,
+ *     because the invoice half of UNTDID 1001 does not contain `381`.
+ *   - **CII** has no such split. One root element, `rsm:CrossIndustryInvoice`,
+ *     one type-code element, `ram:TypeCode`, and BR-CL-01 admits the *union* of
+ *     the two code lists there (verified against
+ *     `EN16931-CII-validation.xsl` @ validation-1.3.15, which tests membership
+ *     of a single 62-code literal).
+ *
+ * So the caller sets one field and this module decides what that means. There
+ * is no `documentType` discriminant in the input model on purpose: BT-3 already
+ * *is* the discriminant, the regulation says so, and a second field would let a
+ * caller state `{ documentType: "invoice", invoiceTypeCode: "381" }` — a
+ * contradiction the model should not be able to express.
+ *
+ * Nothing here is a code list. `INVOICE_TYPE_CODES` and
+ * `CREDIT_NOTE_TYPE_CODES_CL` in `codelists/invoice-type.ts` are generated from
+ * the schematron and are what BR-CL-01 tests; this module only routes.
+ */
+
+/** Default BT-3 document type code: 380 = commercial invoice (UNTDID 1001). */
+const DEFAULT_INVOICE_TYPE_CODE = "380";
+/**
+ * BT-3 values that make the document a credit note rather than an invoice.
+ *
+ * Derived, not typed out: it is every code on the credit-note half of BR-CL-01
+ * that is **not** also on the invoice half. That exclusion is the whole subtlety
+ * of UNTDID 1001 in EN 16931 — the two lists overlap. `81` ("Credit note related
+ * to goods or services") appears on *both*, so a document carrying it is
+ * ambiguous, and this build resolves the ambiguity towards an invoice: `81` on
+ * an `ubl:Invoice` passes BR-CL-01, so routing it to a `CreditNote` would change
+ * the document a caller has been getting since 0.1.0 for no gain. State `381`
+ * if you mean a credit note; that is what everyone else means by one.
+ *
+ * ⚠ **The meaning of this set changed in 0.5.0.** Until 0.4.0 it held six
+ * hand-picked codes and was the set generation *refused*. It is now the set that
+ * selects the credit-note binding, and it is derived from the code list rather
+ * than curated, so it also covers `83`, `420`, `458`, `502`, `503` and `532` —
+ * codes that used to produce an `ubl:Invoice` that BR-CL-01 rejected.
+ */
+const CREDIT_NOTE_TYPE_CODES = new Set(CREDIT_NOTE_TYPE_CODES_CL.filter((code) => !INVOICE_TYPE_CODES_SET.has(code)));
+/** BT-3 as the document states it: trimmed, with the default applied. */
+const document_type_resolveTypeCode = (invoiceTypeCode) => (invoiceTypeCode ?? DEFAULT_INVOICE_TYPE_CODE).trim();
+/** Which document type a BT-3 code asks for. */
+const documentKindOf = (invoiceTypeCode) => CREDIT_NOTE_TYPE_CODES.has(document_type_resolveTypeCode(invoiceTypeCode))
+    ? "credit-note"
+    : "invoice";
+/**
+ * True when this input describes a credit note.
+ *
+ * ```ts
+ * isCreditNote({ invoiceTypeCode: "381" }); // true
+ * isCreditNote({});                          // false — defaults to 380
+ * ```
+ *
+ * Exported because a caller branching on the document type should not have to
+ * re-derive the code list: `generateXRechnungUBL` emits a `ubl:CreditNote` for
+ * exactly the inputs this returns `true` for.
+ */
+const isCreditNote = (input) => documentKindOf(input?.invoiceTypeCode) === "credit-note";
+/**
+ * "credit note" / "invoice", for a message that has to name the document it is
+ * talking about. Findings read badly when they say "invoice" at a caller who
+ * asked for a credit note, and every rule message in this package is meant to
+ * be readable by someone who has never opened the standard.
+ */
+const documentNoun = (input) => isCreditNote(input) ? "credit note" : "invoice";
+/**
+ * Root element path prefix for a `TeachingError.xpath`, per document type.
+ *
+ * `/ubl:Invoice` and `/ubl:CreditNote` are different documents, and an XPath
+ * that names the wrong root resolves to nothing in the file the reader is
+ * looking at.
+ */
+const xpathRoot = (input) => isCreditNote(input) ? "/ubl:CreditNote" : "/ubl:Invoice";
+
+;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/xml.js
+/**
+ * Minimal XML builder. Deliberately hand-rolled: this package ships with zero
+ * runtime dependencies, and UBL only needs elements, attributes and text.
+ *
+ * UBL 2.1 documents are validated against a *sequence* content model, so
+ * element order is part of correctness — the callers in `generate.ts` emit
+ * children in schema order and this module never reorders anything.
+ */
+/** Escape text content. `>` is escaped too, so `]]>` can never appear by accident. */
+function xml_escapeText(value) {
+    return value
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
+}
+/** Escape an attribute value: text escaping plus both quote styles. */
+function xml_escapeAttr(value) {
+    return xml_escapeText(value).replace(/"/g, "&quot;").replace(/'/g, "&apos;");
+}
+/**
+ * Strip characters that are not legal in XML 1.0 at all (control characters
+ * other than tab/LF/CR). These cannot be escaped — they must be removed, or the
+ * document is not well-formed no matter how it is encoded.
+ *
+ * Unpaired surrogates go too. A lone U+D800–U+DFFF is a legal JavaScript string
+ * element and not a character at all in XML terms: it has no UTF-8 encoding, so
+ * a document containing one is ill-formed however carefully the rest is
+ * escaped. Well-formed pairs are left exactly as they are — an emoji in a
+ * trading name is a real character and must survive.
+ */
+function xml_stripInvalidXmlChars(value) {
+    return (value
+        // eslint-disable-next-line no-control-regex
+        .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F￾￿]/g, "")
+        .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/g, "")
+        .replace(/(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, ""));
+}
+function renderAttrs(attrs) {
+    if (!attrs)
+        return "";
+    return Object.entries(attrs)
+        .filter(([, v]) => v !== undefined && v !== "")
+        .map(([k, v]) => ` ${k}="${xml_escapeAttr(xml_stripInvalidXmlChars(String(v)))}"`)
+        .join("");
+}
+/** A leaf element with text content. Returns null-ish nodes for absent values. */
+function xml_el(name, value, attrs) {
+    if (value === undefined || value === null)
+        return null;
+    const text = xml_escapeText(xml_stripInvalidXmlChars(String(value)));
+    return {
+        render(indent, level) {
+            const pad = indent.repeat(level);
+            return `${pad}<${name}${renderAttrs(attrs)}>${text}</${name}>`;
+        },
+    };
+}
+/** A container element. Emits nothing when it has no non-null children. */
+function xml_group(name, children, attrs) {
+    const kept = children.filter((c) => Boolean(c));
+    if (kept.length === 0)
+        return null;
+    return {
+        render(indent, level) {
+            const pad = indent.repeat(level);
+            const inner = kept.map((c) => c.render(indent, level + 1)).join("\n");
+            return `${pad}<${name}${renderAttrs(attrs)}>\n${inner}\n${pad}</${name}>`;
+        },
+    };
+}
+/** Like `group`, but kept even when empty — for elements whose presence is the signal. */
+function xml_groupAlways(name, children, attrs) {
+    const kept = children.filter((c) => Boolean(c));
+    return {
+        render(indent, level) {
+            const pad = indent.repeat(level);
+            if (kept.length === 0)
+                return `${pad}<${name}${renderAttrs(attrs)}/>`;
+            const inner = kept.map((c) => c.render(indent, level + 1)).join("\n");
+            return `${pad}<${name}${renderAttrs(attrs)}>\n${inner}\n${pad}</${name}>`;
+        },
+    };
+}
+/** Serialise a root node into a complete document with XML declaration. */
+function xml_document(root, indent = "  ") {
+    return `<?xml version="1.0" encoding="UTF-8"?>\n${root.render(indent, 0)}\n`;
+}
+
+;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/payment-means.js
+
+/**
+ * The payment means code (BT-81), inferred from the payment account.
+ *
+ * BR-49 (and XRechnung's BR-DE-1) make a means code mandatory, and a caller
+ * who has an IBAN has no reason to know that UNTDID 4461 wants "58" for it.
+ * The account already says what kind of payment it is, so when the code is
+ * left out it is filled in from the account, and reported, and never when it
+ * is stated.
+ *
+ * Only a code that is *absent* (`undefined`) is inferred. An empty string is
+ * an explicit value, as it is everywhere in this model, and BR-49 judges it:
+ * that is also what a document read from XML carries when its payment means
+ * code is missing, so `validate()` on a file is untouched by this module.
+ */
+/**
+ * IBAN country prefixes in the SEPA schemes' geographical scope, from the
+ * IBAN column of EPC409-09 "EPC list of Countries in the SEPA Schemes'
+ * Geographical Scope", version 8.0, issued 24 December 2025. It is a list of
+ * prefixes rather than countries because territories bank under their
+ * parent's: Åland under FI, the French overseas departments and collectivities
+ * under FR, Guernsey, Jersey and the Isle of Man under GB. Albania, Moldova,
+ * Montenegro and North Macedonia joined with an operational readiness date of
+ * 5 October 2025, Serbia with one of May 2026.
+ */
+const SEPA_IBAN_COUNTRIES = new Set([
+    "AD", "AL", "AT", "BE", "BG", "CH", "CY", "CZ", "DE", "DK", "EE", "ES",
+    "FI", "FR", "GB", "GI", "GR", "HR", "HU", "IE", "IS", "IT", "LI", "LT",
+    "LU", "LV", "MC", "MD", "ME", "MK", "MT", "NL", "NO", "PL", "PT", "RO",
+    "RS", "SE", "SI", "SK", "SM", "VA",
+]);
+const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const given = (value) => value !== undefined && value !== null && String(value).trim() !== "";
+/** The two-letter country prefix of an IBAN, or "" when it has none. */
+const ibanCountry = (iban) => {
+    if (typeof iban !== "string")
+        return "";
+    const prefix = iban.replace(/\s+/g, "").slice(0, 2).toUpperCase();
+    return /^[A-Z]{2}$/.test(prefix) ? prefix : "";
+};
+/**
+ * The code the payment instructions imply, or undefined when there is nothing
+ * to infer: no payment group, a stated code, or neither a mandate nor an IBAN.
+ *
+ * A mandate reference means the seller collects, so it decides first: `59`,
+ * SEPA direct debit, which exists in euro only, or `49`, direct debit, for
+ * any other currency or a debited account outside SEPA. Otherwise an IBAN
+ * means the buyer pays: `58`, SEPA credit transfer, in euro to a SEPA
+ * account, or `30`, credit transfer, for everything else.
+ */
+function payment_means_inferPaymentMeans(input) {
+    if (!isObject(input))
+        return undefined;
+    const payment = input.payment;
+    if (!isObject(payment) || payment.meansCode !== undefined)
+        return undefined;
+    const currency = typeof input.currency === "string" ? input.currency.trim().toUpperCase() : "";
+    const debit = payment.directDebit;
+    if (isObject(debit) && given(debit.mandateReference)) {
+        const country = ibanCountry(debit.debitedAccount);
+        const sepa = currency === "EUR" && (country === "" || SEPA_IBAN_COUNTRIES.has(country));
+        return { code: sepa ? "59" : "49", currency, country, mandate: true };
+    }
+    if (given(payment.iban)) {
+        const country = ibanCountry(payment.iban);
+        const sepa = currency === "EUR" && SEPA_IBAN_COUNTRIES.has(country);
+        return { code: sepa ? "58" : "30", currency, country, mandate: false };
+    }
+    return undefined;
+}
+/** The input with the inferred code written in. The same object when nothing is inferred. */
+function payment_means_expandPaymentMeans(input) {
+    const inference = payment_means_inferPaymentMeans(input);
+    if (!inference)
+        return input;
+    return { ...input, payment: { ...input.payment, meansCode: inference.code } };
+}
+const MEANS_NAMES = {
+    "58": "SEPA credit transfer",
+    "30": "credit transfer",
+    "59": "SEPA direct debit",
+    "49": "direct debit",
+};
+/** Why the inference came out as it did, in one clause. */
+function because(inference) {
+    const { code, currency, country, mandate } = inference;
+    const shown = currency === "" ? "not stated" : currency;
+    if (mandate) {
+        if (code === "59") {
+            return `the payment instructions carry a direct-debit mandate reference (BT-89) and the invoice is in euro${country === "" ? "" : `, debiting an account in ${country}, which takes part in the SEPA scheme`}`;
+        }
+        return `the payment instructions carry a direct-debit mandate reference (BT-89), but ${currency !== "EUR"
+            ? `the invoice currency (BT-5) is ${shown}, and SEPA direct debits are in euro only`
+            : `the debited account's country, ${country}, is not in the SEPA scheme`}`;
+    }
+    if (code === "58") {
+        return `there is an IBAN (BT-84), the invoice currency (BT-5) is EUR, and the IBAN's country, ${country}, takes part in the SEPA scheme`;
+    }
+    return `there is an IBAN (BT-84), but ${currency !== "EUR"
+        ? `the invoice currency (BT-5) is ${shown}, and SEPA credit transfers are in euro only`
+        : country === ""
+            ? "it does not start with a country code"
+            : `its country, ${country}, is not in the SEPA scheme`}`;
+}
+/** The `ATW-PAYMENT-MEANS-INFERRED` note for an inference. */
+function payment_means_paymentMeansNote(input, inference) {
+    const { code } = inference;
+    return {
+        rule: "ATW-PAYMENT-MEANS-INFERRED",
+        field: "BT-81",
+        severity: "information",
+        message: `payment.meansCode was not given, so the payment means type code (BT-81) was set to "${code}", ${MEANS_NAMES[code]}: ${because(inference)}. This is the code validateInput judged and the generators write.`,
+        fix: "Nothing needs fixing. If the buyer should pay another way, state payment.meansCode yourself; a stated code is never replaced.",
+        example: inference.mandate
+            ? `"payment": { "meansCode": "${code}", "directDebit": { "mandateReference": "MANDAT-2026-01" } }`
+            : `"payment": { "meansCode": "${code}", "iban": "DE02120300000000202051" }`,
+        xpath: `${xpathRoot(input)}/cac:PaymentMeans/cbc:PaymentMeansCode`,
+        docsUrl: "https://github.com/attestwire/en16931#not-implemented-yet",
+    };
+}
+
+;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/vat-scenarios.js
+/**
+ * VAT scenarios: the business fact in, the EN 16931 codes out.
+ *
+ * VAT category and exemption logic is a recurring theme in the CEN and KoSIT
+ * rule trackers, and the reason is that the input asks the wrong question. A
+ * developer knows that the customer is a business in France; the standard
+ * wants `AE`, `VATEX-EU-AE` and "Autoliquidation", and the rules that check
+ * them (BR-AE-02, -05, -10) only say afterwards which of the three was wrong. A scenario is asked for instead, and everything below derives the
+ * codes from it. `validateInput` and both generators run this first, so a
+ * scenario and the codes it stands for produce the same document, byte for
+ * byte.
+ *
+ * Nothing here is a tax engine. The caller decides which scenario applies;
+ * this module only refuses to let a correct decision be encoded wrongly.
+ * Rates are never guessed: `"domestic"` takes the caller's rate or reports
+ * that there is none.
+ *
+ * WHERE EACH CODE AND TEXT COMES FROM
+ *
+ * Cross-border scenarios (the codes are the CEF VATEX list's own, and its
+ * descriptions say "Only use with VAT category code AE / K / G"):
+ *   - Reverse charge: "Reverse charge" is the mention Article 226(11a) of
+ *     Directive 2006/112/EC prescribes; "Steuerschuldnerschaft des
+ *     Leistungsempfängers" is § 14a Abs. 5 UStG's; "Autoliquidation" is
+ *     article 242 nonies A, I-13° of annexe II to the CGI.
+ *   - Intra-community supply and export: an exempt supply's invoice has to
+ *     say that it is exempt (§ 14 Abs. 4 Satz 1 Nr. 8 UStG) or cite the
+ *     exempting provision (article 242 nonies A, I-12° annexe II CGI:
+ *     article 262 ter I for intra-community supplies, 262 I for exports). The
+ *     English texts are the standard ones BR-IC-10 and BR-G-10 name, and the
+ *     same as `DEFAULT_EXEMPTION_REASONS`.
+ *
+ * Small-business exemption, established 2026-09-25 (the README's "Say what
+ * happened, not the code" section records the same):
+ *   - Germany. Category E, rate 0, no BT-121 code, because the VATEX list has
+ *     no German code. Category E is KoSIT's own answer: XRechnung change
+ *     request #32, implemented in XRechnung 1.2, specifies BT-118 "E", BT-119
+ *     0 and a BT-120 text for § 19 UStG
+ *     (https://projekte.kosit.org/xrechnung/xrechnung/-/issues/32). Since
+ *     1 January 2025 § 19 Abs. 1 UStG says outright that the turnover "ist
+ *     steuerfrei", so E (exempt) is also what the law says. The text follows
+ *     the most authoritative source on invoice wording rather than KoSIT's
+ *     2018 wording ("Kein Ausweis von Umsatzsteuer, da Kleinunternehmer gemäß
+ *     § 19 UStG") or the common "Gemäß § 19 UStG wird keine Umsatzsteuer
+ *     berechnet.", both written for the old regime, in which the tax was
+ *     merely not levied: § 34a Satz 1 Nr. 5 UStDV requires a note "dass für
+ *     die Lieferung oder sonstige Leistung die Steuerbefreiung für
+ *     Kleinunternehmer gilt", and the BMF letter of 18 March 2025 (III C 3 -
+ *     S 7360/00027/044/105, UStAE 14.7a Abs. 1) accepts any wording that
+ *     names that exemption unambiguously. The text below names it in the
+ *     regulation's own words.
+ *   - France. Category E, `VATEX-FR-FRANCHISE` ("France domestic VAT franchise
+ *     in base" in the CEF VATEX list, which this build ships for BR-CL-22),
+ *     and the mention BOFiP BOI-TVA-DECLA-40-10-20 § 50 prescribes, "TVA non
+ *     applicable, article 293 B du CGI". No French rule ties the code to a
+ *     category (the FNFE-MPE BR-FR schematrons do not mention it), so EN
+ *     16931 decides: BR-Z-10 forbids any exemption reason on Z, and BR-O-10
+ *     requires O's to mean "not subject to VAT", which leaves E. One vendor's
+ *     documentation maps the franchise to Z; carrying the code there fails
+ *     BR-Z-10, so that is not followed.
+ *   - Anywhere else: refused with `ATW-VAT-SCENARIO-UNSUPPORTED`, because each
+ *     member state's scheme has its own wording, and guessing it is how a
+ *     wrong invoice gets written with confidence.
+ */
+/** The five scenarios, in the order the README lists them. */
+const VAT_SCENARIOS = Object.freeze([
+    "domestic",
+    "intra-eu-goods",
+    "intra-eu-services",
+    "export",
+    "small-business-exemption",
+]);
+const SCENARIO_SET = new Set(VAT_SCENARIOS);
+/** True for one of the five scenario names, exactly as written. */
+const isVatScenario = (value) => typeof value === "string" && SCENARIO_SET.has(value);
+/** The VAT category each scenario stands for. */
+const SCENARIO_CATEGORY = {
+    domestic: "S",
+    "intra-eu-goods": "K",
+    "intra-eu-services": "AE",
+    export: "G",
+    "small-business-exemption": "E",
+};
+/** What each scenario means, for messages. */
+const SCENARIO_MEANING = {
+    domestic: "a taxed supply inside the seller's own country",
+    "intra-eu-goods": "goods sent to a VAT-registered business in another EU member state",
+    "intra-eu-services": "a service to a business in another EU member state, which accounts for the VAT itself",
+    export: "goods leaving the EU",
+    "small-business-exemption": "the seller's small-business exemption",
+};
+/**
+ * Categories whose rate is fixed at zero (BR-IC-05, BR-AE-05, BR-G-05,
+ * BR-E-05). A scenario for one of them writes `vatRate: 0` when the item
+ * states none; a stated rate is kept, and the `-05` rule judges it.
+ */
+const ZERO_RATED = new Set(["K", "AE", "G", "E"]);
+/** German for a seller in DE or AT, French for FR, English otherwise. */
+const scenarioLanguage = (sellerCountry) => sellerCountry === "DE" || sellerCountry === "AT"
+    ? "de"
+    : sellerCountry === "FR"
+        ? "fr"
+        : "en";
+const LANGUAGE_NAMES = {
+    de: "German",
+    fr: "French",
+    en: "English",
+};
+/** The three cross-border scenarios' codes and texts. Sources: module comment. */
+const CROSS_BORDER = {
+    "intra-eu-goods": {
+        code: "VATEX-EU-IC",
+        text: {
+            en: "Intra-Community supply",
+            de: "Steuerfreie innergemeinschaftliche Lieferung",
+            fr: "Exonération de TVA, article 262 ter I du CGI",
+        },
+    },
+    "intra-eu-services": {
+        code: "VATEX-EU-AE",
+        text: {
+            en: "Reverse charge",
+            de: "Steuerschuldnerschaft des Leistungsempfängers",
+            fr: "Autoliquidation",
+        },
+    },
+    export: {
+        code: "VATEX-EU-G",
+        text: {
+            en: "Export outside the EU",
+            de: "Steuerfreie Ausfuhrlieferung",
+            fr: "Exonération de TVA, article 262 I du CGI",
+        },
+    },
+};
+/**
+ * The small-business exemptions this build implements, by the seller's
+ * country (BT-40). Sources and the reasoning behind each: module comment.
+ */
+const SMALL_BUSINESS_EXEMPTIONS = {
+    DE: {
+        text: "Steuerbefreiung für Kleinunternehmer gemäß § 19 UStG",
+        scheme: "§ 19 UStG",
+    },
+    FR: {
+        code: "VATEX-FR-FRANCHISE",
+        text: "TVA non applicable, article 293 B du CGI",
+        scheme: "the franchise en base, article 293 B du CGI",
+    },
+};
+/**
+ * The exemption a scenario states for a seller in `sellerCountry`.
+ * Undefined for `"domestic"`, whose category S carries none (BR-S-10), and for
+ * a small business outside the countries above.
+ */
+function scenarioExemption(scenario, sellerCountry) {
+    if (scenario === "domestic")
+        return undefined;
+    if (scenario === "small-business-exemption") {
+        const exemption = SMALL_BUSINESS_EXEMPTIONS[sellerCountry];
+        if (!exemption)
+            return undefined;
+        return exemption.code === undefined
+            ? { text: exemption.text }
+            : { code: exemption.code, text: exemption.text };
+    }
+    const entry = CROSS_BORDER[scenario];
+    return { code: entry.code, text: entry.text[scenarioLanguage(sellerCountry)] };
+}
+const vat_scenarios_isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+/** Null and undefined both mean "not stated", as JSON callers use them. */
+const stated = (value) => value !== undefined && value !== null;
+const carriesScenario = (entry) => vat_scenarios_isObject(entry) && entry.vatScenario !== undefined;
+/** True when the input, one of its lines or one of its allowances or charges carries `vatScenario`. */
+function hasVatScenario(input) {
+    if (!vat_scenarios_isObject(input))
+        return false;
+    if (input.vatScenario !== undefined)
+        return true;
+    for (const list of [input.lines, input.allowances, input.charges]) {
+        if (Array.isArray(list) && list.some(carriesScenario))
+            return true;
+    }
+    return false;
+}
+const normaliseCountry = (value) => typeof value === "string" ? value.trim().toUpperCase() : "";
+/**
+ * Work out what the scenarios on this input say, item by item, without writing
+ * anything. Never throws: anything that is not the shape it expects is left
+ * for the rules to report.
+ */
+function planVatScenarios(input) {
+    const facts = input;
+    const sellerCountry = normaliseCountry(facts?.seller?.address?.countryCode);
+    const plan = {
+        present: hasVatScenario(facts),
+        invoiceScenario: vat_scenarios_isObject(facts) ? facts.vatScenario : undefined,
+        sellerCountry,
+        language: scenarioLanguage(sellerCountry),
+        items: [],
+        fills: {},
+    };
+    if (!plan.present || !vat_scenarios_isObject(facts))
+        return plan;
+    const invoiceGiven = stated(plan.invoiceScenario);
+    const lists = [
+        ["line", facts.lines],
+        ["allowance", facts.allowances],
+        ["charge", facts.charges],
+    ];
+    for (const [kind, list] of lists) {
+        if (!Array.isArray(list))
+            continue;
+        list.forEach((entry, index) => {
+            if (!vat_scenarios_isObject(entry))
+                return;
+            const ownGiven = stated(entry.vatScenario);
+            if (!ownGiven && !invoiceGiven)
+                return;
+            const scenario = ownGiven ? entry.vatScenario : plan.invoiceScenario;
+            const item = {
+                kind,
+                index,
+                scenario,
+                inherited: !ownGiven,
+                outcome: "unknown",
+                rateFilled: false,
+            };
+            const statedCategory = entry.vatCategory;
+            if (stated(statedCategory))
+                item.stated = statedCategory;
+            if (isVatScenario(scenario)) {
+                const category = SCENARIO_CATEGORY[scenario];
+                item.category = category;
+                if (scenario === "small-business-exemption" &&
+                    SMALL_BUSINESS_EXEMPTIONS[sellerCountry] === undefined) {
+                    item.outcome = "unsupported";
+                }
+                else if (!stated(statedCategory)) {
+                    item.outcome = "applied";
+                }
+                else if (statedCategory === category) {
+                    item.outcome = "agrees";
+                }
+                else {
+                    item.outcome = item.inherited ? "overridden" : "conflict";
+                }
+                if ((item.outcome === "applied" || item.outcome === "agrees") &&
+                    ZERO_RATED.has(category) &&
+                    entry.vatRate === undefined) {
+                    item.rateFilled = true;
+                }
+            }
+            plan.items.push(item);
+        });
+    }
+    // BT-120 and BT-121 are per breakdown group, that is per category, so a
+    // category's exemption is filled once, from the scenario that produced it.
+    // Each half is filled only where the caller left it out: a stated code or
+    // text always wins. A stated code other than the scenario's means the caller
+    // has a different exemption in mind, so the scenario's text is not put
+    // beside it either.
+    const codes = facts.vatExemptionReasonCodes;
+    const texts = facts.vatExemptionReasons;
+    const codesWritable = codes === undefined || vat_scenarios_isObject(codes);
+    const textsWritable = texts === undefined || vat_scenarios_isObject(texts);
+    for (const item of plan.items) {
+        if (item.outcome !== "applied" && item.outcome !== "agrees")
+            continue;
+        const category = item.category;
+        if (category in plan.fills)
+            continue;
+        const exemption = scenarioExemption(item.scenario, sellerCountry);
+        if (!exemption)
+            continue;
+        const statedCode = vat_scenarios_isObject(codes) ? codes[category] : undefined;
+        const statedText = vat_scenarios_isObject(texts) ? texts[category] : undefined;
+        const fill = {};
+        if (exemption.code !== undefined && statedCode === undefined && codesWritable) {
+            fill.code = exemption.code;
+        }
+        const codeAgrees = statedCode === undefined ||
+            (typeof statedCode === "string" &&
+                exemption.code !== undefined &&
+                statedCode.trim().toUpperCase() === exemption.code);
+        if (statedText === undefined && codeAgrees && textsWritable)
+            fill.text = exemption.text;
+        if (fill.code !== undefined || fill.text !== undefined)
+            plan.fills[category] = fill;
+    }
+    return plan;
+}
+// ---------------------------------------------------------------------------
+// Writing the explicit invoice
+// ---------------------------------------------------------------------------
+const itemKey = (kind, index) => `${kind}:${index}`;
+/** True when the scenario's codes go on this item. */
+const takesScenario = (item) => item.outcome === "applied" || item.outcome === "agrees";
+function rewriteEntry(entry, item) {
+    if (!vat_scenarios_isObject(entry))
+        return entry;
+    if (entry.vatScenario === undefined && (!item || !takesScenario(item)))
+        return entry;
+    const { vatScenario: _dropped, ...rest } = entry;
+    if (!item || !takesScenario(item))
+        return rest;
+    const next = { ...rest, vatCategory: item.category };
+    if (item.rateFilled)
+        next.vatRate = 0;
+    return next;
+}
+/** The input with the plan written into it. The same object when there is nothing to write. */
+function explicitInvoice(input, plan) {
+    if (!plan.present || !vat_scenarios_isObject(input))
+        return input;
+    const facts = input;
+    const items = new Map(plan.items.map((item) => [itemKey(item.kind, item.index), item]));
+    const rewrite = (kind, list) => Array.isArray(list)
+        ? list.map((entry, index) => rewriteEntry(entry, items.get(itemKey(kind, index))))
+        : list;
+    const { vatScenario: _dropped, ...rest } = facts;
+    const out = { ...rest, lines: rewrite("line", facts.lines) };
+    if (facts.allowances !== undefined)
+        out.allowances = rewrite("allowance", facts.allowances);
+    if (facts.charges !== undefined)
+        out.charges = rewrite("charge", facts.charges);
+    const codes = {};
+    const texts = {};
+    for (const [category, fill] of Object.entries(plan.fills)) {
+        if (fill?.code !== undefined)
+            codes[category] = fill.code;
+        if (fill?.text !== undefined)
+            texts[category] = fill.text;
+    }
+    if (Object.keys(codes).length > 0) {
+        out.vatExemptionReasonCodes = { ...facts.vatExemptionReasonCodes, ...codes };
+    }
+    if (Object.keys(texts).length > 0) {
+        out.vatExemptionReasons = { ...facts.vatExemptionReasons, ...texts };
+    }
+    return out;
+}
+/**
+ * The explicit invoice a scenario input stands for, and nothing else. This is
+ * what the generators call: the same writing as `applyVatScenarios`, without
+ * building the notes they would throw away.
+ */
+function expandVatScenarios(input) {
+    if (!hasVatScenario(input))
+        return input;
+    return explicitInvoice(input, planVatScenarios(input));
+}
+// ---------------------------------------------------------------------------
+// Notes: what was filled in, as `information` findings
+// ---------------------------------------------------------------------------
+const LIMITS_DOCS = "https://github.com/attestwire/en16931#not-implemented-yet";
+const CATEGORY_LABELS = {
+    S: "standard rated",
+    K: "intra-community supply",
+    AE: "reverse charge",
+    G: "export outside the EU",
+    E: "exempt from VAT",
+};
+/** "a", "a and b", "a, b and c". */
+const joinWords = (words) => words.length <= 1
+    ? words.join("")
+    : `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}`;
+/** "line 1", "lines 1 and 2", "the document level charge charges[0]", joined. */
+function describeItems(items) {
+    const parts = [];
+    const lines = items.filter((item) => item.kind === "line").map((item) => String(item.index + 1));
+    if (lines.length > 0)
+        parts.push(`${lines.length === 1 ? "line" : "lines"} ${joinWords(lines)}`);
+    for (const kind of ["allowance", "charge"]) {
+        const paths = items
+            .filter((item) => item.kind === kind)
+            .map((item) => `${kind}s[${item.index}]`);
+        if (paths.length > 0) {
+            parts.push(`the document level ${kind}${paths.length === 1 ? "" : "s"} ${joinWords(paths)}`);
+        }
+    }
+    return joinWords(parts);
+}
+/** The business terms for an item's category and rate. */
+const TERMS = {
+    line: { category: "BT-151", rate: "BT-152" },
+    allowance: { category: "BT-95", rate: "BT-96" },
+    charge: { category: "BT-102", rate: "BT-103" },
+};
+/** "vatScenario "x" (what it means)", naming the scheme for a small business. */
+function scenarioPhrase(scenario, sellerCountry) {
+    const scheme = SMALL_BUSINESS_EXEMPTIONS[sellerCountry]?.scheme;
+    const meaning = scenario === "small-business-exemption" && scheme
+        ? `${SCENARIO_MEANING[scenario]}, ${scheme}`
+        : SCENARIO_MEANING[scenario];
+    return `vatScenario "${scenario}" (${meaning})`;
+}
+/**
+ * One `ATW-VAT-SCENARIO-APPLIED` note per scenario that filled anything in,
+ * listing each field it filled. `validateInput` reports the same notes as
+ * `information`, which never affects `valid`.
+ */
+function scenarioNotes(input, plan) {
+    if (!plan.present)
+        return [];
+    const notes = [];
+    for (const scenario of VAT_SCENARIOS) {
+        const active = plan.items.filter((item) => item.scenario === scenario && takesScenario(item));
+        if (active.length === 0)
+            continue;
+        const category = SCENARIO_CATEGORY[scenario];
+        const categoryFilled = active.filter((item) => item.outcome === "applied");
+        const rateFilled = active.filter((item) => item.rateFilled);
+        const fill = plan.fills[category];
+        if (categoryFilled.length === 0 && rateFilled.length === 0 && !fill)
+            continue;
+        const filled = [];
+        const fields = new Set();
+        // Category and rate on the same items read as one clause, which is the
+        // ordinary case: an item that states neither gets both.
+        const together = categoryFilled.length > 0 &&
+            categoryFilled.length === rateFilled.length &&
+            categoryFilled.every((item) => item.rateFilled);
+        if (categoryFilled.length > 0) {
+            filled.push(`vatCategory "${category}" (${CATEGORY_LABELS[category]})${together ? " and vatRate 0" : ""} on ${describeItems(categoryFilled)}${scenario === "domestic" ? ", at the rate each states" : ""}`);
+            for (const item of categoryFilled)
+                fields.add(TERMS[item.kind].category);
+        }
+        if (rateFilled.length > 0) {
+            if (!together)
+                filled.push(`vatRate 0 on ${describeItems(rateFilled)}`);
+            for (const item of rateFilled)
+                fields.add(TERMS[item.kind].rate);
+        }
+        if (fill?.code !== undefined) {
+            filled.push(`vatExemptionReasonCodes.${category} "${fill.code}" (BT-121)`);
+            fields.add("BT-121");
+        }
+        if (fill?.text !== undefined) {
+            filled.push(`vatExemptionReasons.${category} "${fill.text}" (BT-120)`);
+            fields.add("BT-120");
+        }
+        const language = fill?.text === undefined
+            ? ""
+            : ` The text is in ${LANGUAGE_NAMES[plan.language]} because ${plan.sellerCountry === ""
+                ? "the invoice states no seller country (BT-40)"
+                : `the seller's country (BT-40) is ${plan.sellerCountry}`}${plan.language === "en" ? "; German is used for DE and AT, French for FR" : ""}.`;
+        const exampleParts = [`"vatCategory": "${category}"`];
+        if (rateFilled.length > 0)
+            exampleParts.push(`"vatRate": 0`);
+        const example = [
+            ...exampleParts,
+            ...(fill?.code === undefined ? [] : [`"vatExemptionReasonCodes": { "${category}": "${fill.code}" }`]),
+            ...(fill?.text === undefined ? [] : [`"vatExemptionReasons": { "${category}": "${fill.text}" }`]),
+        ].join(", ");
+        notes.push({
+            rule: "ATW-VAT-SCENARIO-APPLIED",
+            field: [...fields],
+            severity: "information",
+            message: `${scenarioPhrase(scenario, plan.sellerCountry)} was turned into codes. Filled in: ${joinWords(filled)}.${language} These are the codes validateInput judged and the generators write, and applyVatScenarios returns them as an explicit invoice.`,
+            fix: `Nothing needs fixing. To write something else, state it yourself: an explicit vatCategory, vatRate, vatExemptionReasons.${category} or vatExemptionReasonCodes.${category} always wins over a scenario.`,
+            example,
+            docsUrl: LIMITS_DOCS,
+        });
+    }
+    return notes;
+}
+/**
+ * Turn every `vatScenario` into the codes it stands for.
+ *
+ * Returns the explicit invoice, with no `vatScenario` left in it, and one
+ * `information` note (`ATW-VAT-SCENARIO-APPLIED`) per scenario that filled
+ * anything in. Pure: the input is not modified, and an input with no
+ * `vatScenario` anywhere comes back as the very same object with no notes.
+ *
+ * What each scenario fills, where the item does not state it already:
+ *
+ * | scenario | category | rate | BT-121 | BT-120 |
+ * |---|---|---|---|---|
+ * | `"domestic"` | S | yours; never guessed | — | — |
+ * | `"intra-eu-goods"` | K | 0 | VATEX-EU-IC | e.g. "Intra-Community supply" |
+ * | `"intra-eu-services"` | AE | 0 | VATEX-EU-AE | e.g. "Reverse charge" |
+ * | `"export"` | G | 0 | VATEX-EU-G | e.g. "Export outside the EU" |
+ * | `"small-business-exemption"` | E | 0 | VATEX-FR-FRANCHISE in France | § 19 UStG / art. 293 B CGI wording |
+ *
+ * Explicit values always win: a stated `vatCategory`, `vatRate`,
+ * `vatExemptionReasons` entry or `vatExemptionReasonCodes` entry is kept. An
+ * item whose own `vatScenario` and own `vatCategory` disagree keeps its
+ * category, gets nothing from the scenario, and is the fatal
+ * `ATW-VAT-SCENARIO-CONFLICT` in `validateInput`. Missing facts (a VAT
+ * identifier, the deliver-to country, a domestic rate) are not filled or
+ * invented: `validateInput` reports each as `ATW-VAT-SCENARIO-FACT-MISSING`,
+ * so the returned invoice may still be incomplete, and is typed as the
+ * explicit form it will be once they are supplied.
+ */
+function vat_scenarios_applyVatScenarios(input) {
+    const plan = planVatScenarios(input);
+    return { invoice: explicitInvoice(input, plan), notes: scenarioNotes(input, plan) };
+}
+
+;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/defaults.js
+
+
+/**
+ * Everything the engine fills in from business facts, in one pass.
+ *
+ * Two things today: the VAT scenarios (`applyVatScenarios`) and the payment
+ * means code inferred from the payment account (`payment-means.ts`). They are
+ * one function rather than two options because `validateInput` and both
+ * generators must apply exactly the same set, in the same order, or a caller
+ * would validate one document and send another. `applyVatScenarios` stays
+ * exported on its own for a caller who wants the VAT half only.
+ *
+ * The two halves touch disjoint fields (lines, allowances, charges and the
+ * exemption maps; `payment.meansCode`), so their order cannot change the
+ * result. An input neither applies to comes back as the same object.
+ */
+/**
+ * The explicit invoice, without the notes. What the generators and
+ * `runInputRules` call.
+ */
+function defaults_expandDefaults(input) {
+    return payment_means_expandPaymentMeans(expandVatScenarios(input));
+}
+/**
+ * Fill in every code the facts imply, and say what was filled.
+ *
+ * `applyVatScenarios`, then the payment means code: when `payment.meansCode`
+ * is left out (absent, not empty), it becomes `"59"` for a direct-debit
+ * mandate in euro (`"49"` otherwise), or, with an IBAN, `"58"` when the
+ * currency is EUR and the IBAN's country is in the SEPA scheme (`"30"`
+ * otherwise). Each inference is one `ATW-PAYMENT-MEANS-INFERRED` note, after
+ * the scenarios' `ATW-VAT-SCENARIO-APPLIED` notes.
+ *
+ * This is the pass `validateInput`, `generateXRechnungUBL` and `generateCii`
+ * apply before anything else, so `applyDefaults(facts).invoice` is the
+ * invoice they judge and write. Pure; an input with nothing to fill comes
+ * back as the same object with no notes.
+ */
+function applyDefaults(input) {
+    const vat = applyVatScenarios(input);
+    const inference = inferPaymentMeans(vat.invoice);
+    if (!inference)
+        return vat;
+    return {
+        invoice: expandPaymentMeans(vat.invoice),
+        notes: [...vat.notes, paymentMeansNote(vat.invoice, inference)],
+    };
+}
+
 ;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/generate.js
 
 
@@ -65230,15 +66934,15 @@ class UnsupportedDocumentTypeError extends GenerationError {
  *   cac:AddressLine, cac:Country
  */
 function addressNode(name, a) {
-    return groupAlways(name, [
-        el("cbc:StreetName", a.line1),
-        el("cbc:AdditionalStreetName", a.line2),
-        el("cbc:CityName", a.city),
-        el("cbc:PostalZone", a.postalCode),
-        el("cbc:CountrySubentity", a.countrySubdivision),
-        a.line3 ? group("cac:AddressLine", [el("cbc:Line", a.line3)]) : null,
-        group("cac:Country", [
-            el("cbc:IdentificationCode", a.countryCode?.toUpperCase()),
+    return xml_groupAlways(name, [
+        xml_el("cbc:StreetName", a.line1),
+        xml_el("cbc:AdditionalStreetName", a.line2),
+        xml_el("cbc:CityName", a.city),
+        xml_el("cbc:PostalZone", a.postalCode),
+        xml_el("cbc:CountrySubentity", a.countrySubdivision),
+        a.line3 ? xml_group("cac:AddressLine", [xml_el("cbc:Line", a.line3)]) : null,
+        xml_group("cac:Country", [
+            xml_el("cbc:IdentificationCode", a.countryCode?.toUpperCase()),
         ]),
     ]);
 }
@@ -65256,61 +66960,61 @@ function addressNode(name, a) {
  */
 function partyNode(party, options = {}) {
     const endpoint = party.electronicAddress
-        ? el("cbc:EndpointID", party.electronicAddress.value, {
+        ? xml_el("cbc:EndpointID", party.electronicAddress.value, {
             schemeID: party.electronicAddress.schemeId,
         })
         : null;
     const contact = party.contact
-        ? group("cac:Contact", [
-            el("cbc:Name", party.contact.name),
-            el("cbc:Telephone", party.contact.phone),
-            el("cbc:ElectronicMail", party.contact.email),
+        ? xml_group("cac:Contact", [
+            xml_el("cbc:Name", party.contact.name),
+            xml_el("cbc:Telephone", party.contact.phone),
+            xml_el("cbc:ElectronicMail", party.contact.email),
         ])
         : null;
-    return groupAlways("cac:Party", [
+    return xml_groupAlways("cac:Party", [
         endpoint,
         party.identifier
-            ? group("cac:PartyIdentification", [
-                el("cbc:ID", party.identifier.value, {
+            ? xml_group("cac:PartyIdentification", [
+                xml_el("cbc:ID", party.identifier.value, {
                     schemeID: party.identifier.schemeId,
                 }),
             ])
             : null,
         options.sepaCreditorIdentifier
-            ? group("cac:PartyIdentification", [
-                el("cbc:ID", options.sepaCreditorIdentifier, { schemeID: "SEPA" }),
+            ? xml_group("cac:PartyIdentification", [
+                xml_el("cbc:ID", options.sepaCreditorIdentifier, { schemeID: "SEPA" }),
             ])
             : null,
-        group("cac:PartyName", [el("cbc:Name", party.tradingName ?? party.name)]),
+        xml_group("cac:PartyName", [xml_el("cbc:Name", party.tradingName ?? party.name)]),
         addressNode("cac:PostalAddress", party.address),
         party.vatId
-            ? group("cac:PartyTaxScheme", [
-                el("cbc:CompanyID", party.vatId),
-                group("cac:TaxScheme", [el("cbc:ID", "VAT")]),
+            ? xml_group("cac:PartyTaxScheme", [
+                xml_el("cbc:CompanyID", party.vatId),
+                xml_group("cac:TaxScheme", [xml_el("cbc:ID", "VAT")]),
             ])
             : null,
         party.taxRegistrationId
-            ? group("cac:PartyTaxScheme", [
-                el("cbc:CompanyID", party.taxRegistrationId),
-                group("cac:TaxScheme", [el("cbc:ID", "FC")]),
+            ? xml_group("cac:PartyTaxScheme", [
+                xml_el("cbc:CompanyID", party.taxRegistrationId),
+                xml_group("cac:TaxScheme", [xml_el("cbc:ID", "FC")]),
             ])
             : null,
-        groupAlways("cac:PartyLegalEntity", [
-            el("cbc:RegistrationName", party.legalName ?? party.name),
-            el("cbc:CompanyID", party.legalRegistrationId, {
+        xml_groupAlways("cac:PartyLegalEntity", [
+            xml_el("cbc:RegistrationName", party.legalName ?? party.name),
+            xml_el("cbc:CompanyID", party.legalRegistrationId, {
                 schemeID: party.legalRegistrationSchemeId,
             }),
-            el("cbc:CompanyLegalForm", party.additionalLegalInformation),
+            xml_el("cbc:CompanyLegalForm", party.additionalLegalInformation),
         ]),
         contact,
     ]);
 }
 /** cac:Period — schema order: StartDate, EndDate, DescriptionCode. */
 function periodNode(name, period) {
-    return group(name, [
-        el("cbc:StartDate", period.startDate),
-        el("cbc:EndDate", period.endDate),
-        el("cbc:DescriptionCode", period.descriptionCode),
+    return xml_group(name, [
+        xml_el("cbc:StartDate", period.startDate),
+        xml_el("cbc:EndDate", period.endDate),
+        xml_el("cbc:DescriptionCode", period.descriptionCode),
     ]);
 }
 /**
@@ -65325,24 +67029,24 @@ function periodNode(name, period) {
  */
 function documentAllowanceChargeNode(entry, isCharge, currency) {
     // Same normalisation the breakdown was computed with (finding 8, 11).
-    const rate = effectiveAllowanceChargeRate(entry);
-    return groupAlways("cac:AllowanceCharge", [
-        el("cbc:ChargeIndicator", isCharge ? "true" : "false"),
-        el("cbc:AllowanceChargeReasonCode", entry.reasonCode),
-        el("cbc:AllowanceChargeReason", entry.reason),
+    const rate = totals_effectiveAllowanceChargeRate(entry);
+    return xml_groupAlways("cac:AllowanceCharge", [
+        xml_el("cbc:ChargeIndicator", isCharge ? "true" : "false"),
+        xml_el("cbc:AllowanceChargeReasonCode", entry.reasonCode),
+        xml_el("cbc:AllowanceChargeReason", entry.reason),
         entry.percentage === undefined
             ? null
-            : el("cbc:MultiplierFactorNumeric", formatNumber(entry.percentage)),
-        el("cbc:Amount", formatAmount(entry.amount), { currencyID: currency }),
+            : xml_el("cbc:MultiplierFactorNumeric", totals_formatPrice(entry.percentage)),
+        xml_el("cbc:Amount", totals_formatAmount(entry.amount), { currencyID: currency }),
         entry.baseAmount === undefined
             ? null
-            : el("cbc:BaseAmount", formatAmount(entry.baseAmount), {
+            : xml_el("cbc:BaseAmount", totals_formatAmount(entry.baseAmount), {
                 currencyID: currency,
             }),
-        groupAlways("cac:TaxCategory", [
-            el("cbc:ID", entry.vatCategory),
-            rate === undefined ? null : el("cbc:Percent", formatNumber(rate)),
-            group("cac:TaxScheme", [el("cbc:ID", "VAT")]),
+        xml_groupAlways("cac:TaxCategory", [
+            xml_el("cbc:ID", entry.vatCategory),
+            rate === undefined ? null : xml_el("cbc:Percent", totals_formatNumber(rate)),
+            xml_group("cac:TaxScheme", [xml_el("cbc:ID", "VAT")]),
         ]),
     ]);
 }
@@ -65353,17 +67057,17 @@ function documentAllowanceChargeNode(entry, isCharge, currency) {
  * not recognise.
  */
 function lineAllowanceChargeNode(entry, isCharge, currency) {
-    return groupAlways("cac:AllowanceCharge", [
-        el("cbc:ChargeIndicator", isCharge ? "true" : "false"),
-        el("cbc:AllowanceChargeReasonCode", entry.reasonCode),
-        el("cbc:AllowanceChargeReason", entry.reason),
+    return xml_groupAlways("cac:AllowanceCharge", [
+        xml_el("cbc:ChargeIndicator", isCharge ? "true" : "false"),
+        xml_el("cbc:AllowanceChargeReasonCode", entry.reasonCode),
+        xml_el("cbc:AllowanceChargeReason", entry.reason),
         entry.percentage === undefined
             ? null
-            : el("cbc:MultiplierFactorNumeric", formatNumber(entry.percentage)),
-        el("cbc:Amount", formatAmount(entry.amount), { currencyID: currency }),
+            : xml_el("cbc:MultiplierFactorNumeric", totals_formatPrice(entry.percentage)),
+        xml_el("cbc:Amount", totals_formatAmount(entry.amount), { currencyID: currency }),
         entry.baseAmount === undefined
             ? null
-            : el("cbc:BaseAmount", formatAmount(entry.baseAmount), {
+            : xml_el("cbc:BaseAmount", totals_formatAmount(entry.baseAmount), {
                 currencyID: currency,
             }),
     ]);
@@ -65376,45 +67080,45 @@ function lineAllowanceChargeNode(entry, isCharge, currency) {
  */
 function supportingDocumentNode(doc) {
     const attachment = doc.attachment
-        ? el("cbc:EmbeddedDocumentBinaryObject", doc.attachment.content, {
+        ? xml_el("cbc:EmbeddedDocumentBinaryObject", doc.attachment.content, {
             mimeCode: doc.attachment.mimeCode,
             filename: doc.attachment.filename,
         })
         : null;
     const external = doc.externalUri
-        ? group("cac:ExternalReference", [el("cbc:URI", doc.externalUri)])
+        ? xml_group("cac:ExternalReference", [xml_el("cbc:URI", doc.externalUri)])
         : null;
-    return groupAlways("cac:AdditionalDocumentReference", [
-        el("cbc:ID", doc.reference),
-        el("cbc:DocumentDescription", doc.description),
+    return xml_groupAlways("cac:AdditionalDocumentReference", [
+        xml_el("cbc:ID", doc.reference),
+        xml_el("cbc:DocumentDescription", doc.description),
         attachment || external
-            ? groupAlways("cac:Attachment", [attachment, external])
+            ? xml_groupAlways("cac:Attachment", [attachment, external])
             : null,
     ]);
 }
 /** cac:TaxTotal with one cac:TaxSubtotal per BG-23 breakdown group. */
 function taxTotalNode(totals, currency) {
-    const subtotals = totals.subtotals.map((sub) => groupAlways("cac:TaxSubtotal", [
-        el("cbc:TaxableAmount", formatAmount(sub.taxableAmount), {
+    const subtotals = totals.subtotals.map((sub) => xml_groupAlways("cac:TaxSubtotal", [
+        xml_el("cbc:TaxableAmount", totals_formatAmount(sub.taxableAmount), {
             currencyID: currency,
         }),
-        el("cbc:TaxAmount", formatAmount(sub.taxAmount), {
+        xml_el("cbc:TaxAmount", totals_formatAmount(sub.taxAmount), {
             currencyID: currency,
         }),
-        groupAlways("cac:TaxCategory", [
-            el("cbc:ID", sub.category),
+        xml_groupAlways("cac:TaxCategory", [
+            xml_el("cbc:ID", sub.category),
             // BR-O-05: category O carries no rate at all.
             sub.rate === undefined
                 ? null
-                : el("cbc:Percent", formatNumber(sub.rate)),
+                : xml_el("cbc:Percent", totals_formatNumber(sub.rate)),
             // BR-S-10 / BR-Z-10 forbid a reason here; totals.ts already suppresses it.
-            el("cbc:TaxExemptionReasonCode", sub.exemptionReasonCode),
-            el("cbc:TaxExemptionReason", sub.exemptionReason),
-            group("cac:TaxScheme", [el("cbc:ID", "VAT")]),
+            xml_el("cbc:TaxExemptionReasonCode", sub.exemptionReasonCode),
+            xml_el("cbc:TaxExemptionReason", sub.exemptionReason),
+            xml_group("cac:TaxScheme", [xml_el("cbc:ID", "VAT")]),
         ]),
     ]));
-    return groupAlways("cac:TaxTotal", [
-        el("cbc:TaxAmount", formatAmount(totals.taxAmount), {
+    return xml_groupAlways("cac:TaxTotal", [
+        xml_el("cbc:TaxAmount", totals_formatAmount(totals.taxAmount), {
             currencyID: currency,
         }),
         ...subtotals,
@@ -65473,10 +67177,10 @@ function generateXRechnungUBL(input, options = {}) {
     // Business facts become codes first, exactly as `applyDefaults` writes
     // them, so the facts and their codes produce the same bytes. An input with
     // nothing to fill in is the same object afterwards.
-    const inv = expandDefaults(input);
-    const typeCode = resolveTypeCode(inv.invoiceTypeCode);
+    const inv = defaults_expandDefaults(input);
+    const typeCode = document_type_resolveTypeCode(inv.invoiceTypeCode);
     const creditNote = documentKindOf(inv.invoiceTypeCode) === "credit-note";
-    const totals = computeTotals(inv);
+    const totals = totals_computeTotals(inv);
     const currency = (inv.currency || "EUR").toUpperCase();
     const taxCurrency = inv.vatAccountingCurrency?.trim().toUpperCase();
     const indent = options.indent ?? "  ";
@@ -65508,42 +67212,42 @@ function generateXRechnungUBL(input, options = {}) {
         // grouped and computed BT-117 from, and it normalises to the precision the
         // rate is written at — so BT-119 and BT-117 can no longer come from two
         // different numbers (finding 8).
-        const rate = effectiveRate(line);
+        const rate = totals_effectiveRate(line);
         const zeroRated = ["Z", "E", "AE", "K", "G"].includes(line.vatCategory);
         // BT-147/BT-148: a gross price with a discount is expressed as an
         // allowance hanging off cac:Price, never as a second price element.
         const priceAllowance = line.grossUnitPrice === undefined
             ? null
-            : groupAlways("cac:AllowanceCharge", [
-                el("cbc:ChargeIndicator", "false"),
+            : xml_groupAlways("cac:AllowanceCharge", [
+                xml_el("cbc:ChargeIndicator", "false"),
                 // BT-147 and BT-148 are prices too, and carry no decimal cap.
-                el("cbc:Amount", formatPrice(line.priceDiscount ?? line.grossUnitPrice - line.unitPrice), { currencyID: currency }),
-                el("cbc:BaseAmount", formatPrice(line.grossUnitPrice), {
+                xml_el("cbc:Amount", totals_formatPriceDiscount(line.grossUnitPrice, line.unitPrice, line.priceDiscount), { currencyID: currency }),
+                xml_el("cbc:BaseAmount", totals_formatPrice(line.grossUnitPrice), {
                     currencyID: currency,
                 }),
             ]);
-        return groupAlways(lineElement, [
-            el("cbc:ID", line.id),
-            el("cbc:Note", line.note),
-            el(quantityElement, formatQuantity(line.quantity), {
+        return xml_groupAlways(lineElement, [
+            xml_el("cbc:ID", line.id),
+            xml_el("cbc:Note", line.note),
+            xml_el(quantityElement, totals_formatQuantity(line.quantity), {
                 unitCode: line.unitCode,
             }),
-            el("cbc:LineExtensionAmount", formatAmount(net), {
+            xml_el("cbc:LineExtensionAmount", totals_formatAmount(net), {
                 currencyID: currency,
             }),
-            el("cbc:AccountingCost", line.buyerAccountingReference),
+            xml_el("cbc:AccountingCost", line.buyerAccountingReference),
             line.period ? periodNode("cac:InvoicePeriod", line.period) : null,
             line.orderLineReference
-                ? group("cac:OrderLineReference", [
-                    el("cbc:LineID", line.orderLineReference),
+                ? xml_group("cac:OrderLineReference", [
+                    xml_el("cbc:LineID", line.orderLineReference),
                 ])
                 : null,
             line.objectIdentifier
-                ? groupAlways("cac:DocumentReference", [
-                    el("cbc:ID", line.objectIdentifier.value, {
+                ? xml_groupAlways("cac:DocumentReference", [
+                    xml_el("cbc:ID", line.objectIdentifier.value, {
                         schemeID: line.objectIdentifier.schemeId,
                     }),
-                    el("cbc:DocumentTypeCode", generate_INVOICED_OBJECT_DOCUMENT_TYPE_CODE),
+                    xml_el("cbc:DocumentTypeCode", generate_INVOICED_OBJECT_DOCUMENT_TYPE_CODE),
                 ])
                 : null,
             ...(line.allowances ?? []).map((entry) => lineAllowanceChargeNode(entry, false, currency)),
@@ -65551,59 +67255,59 @@ function generateXRechnungUBL(input, options = {}) {
             // cac:Item — schema order: Description, Name, BuyersItemIdentification,
             // SellersItemIdentification, StandardItemIdentification, OriginCountry,
             // CommodityClassification, ClassifiedTaxCategory, AdditionalItemProperty.
-            groupAlways("cac:Item", [
-                el("cbc:Description", line.longDescription),
-                el("cbc:Name", line.description),
+            xml_groupAlways("cac:Item", [
+                xml_el("cbc:Description", line.longDescription),
+                xml_el("cbc:Name", line.description),
                 line.buyerItemId
-                    ? group("cac:BuyersItemIdentification", [
-                        el("cbc:ID", line.buyerItemId),
+                    ? xml_group("cac:BuyersItemIdentification", [
+                        xml_el("cbc:ID", line.buyerItemId),
                     ])
                     : null,
                 line.sellerItemId
-                    ? group("cac:SellersItemIdentification", [
-                        el("cbc:ID", line.sellerItemId),
+                    ? xml_group("cac:SellersItemIdentification", [
+                        xml_el("cbc:ID", line.sellerItemId),
                     ])
                     : null,
                 line.standardItemId
-                    ? group("cac:StandardItemIdentification", [
-                        el("cbc:ID", line.standardItemId.value, {
+                    ? xml_group("cac:StandardItemIdentification", [
+                        xml_el("cbc:ID", line.standardItemId.value, {
                             schemeID: line.standardItemId.schemeId,
                         }),
                     ])
                     : null,
                 line.originCountryCode
-                    ? group("cac:OriginCountry", [
-                        el("cbc:IdentificationCode", line.originCountryCode.toUpperCase()),
+                    ? xml_group("cac:OriginCountry", [
+                        xml_el("cbc:IdentificationCode", line.originCountryCode.toUpperCase()),
                     ])
                     : null,
-                ...(line.itemClassifications ?? []).map((classification) => groupAlways("cac:CommodityClassification", [
-                    el("cbc:ItemClassificationCode", classification.code, {
+                ...(line.itemClassifications ?? []).map((classification) => xml_groupAlways("cac:CommodityClassification", [
+                    xml_el("cbc:ItemClassificationCode", classification.code, {
                         listID: classification.schemeId,
                         listVersionID: classification.schemeVersion,
                     }),
                 ])),
-                groupAlways("cac:ClassifiedTaxCategory", [
-                    el("cbc:ID", line.vatCategory),
+                xml_groupAlways("cac:ClassifiedTaxCategory", [
+                    xml_el("cbc:ID", line.vatCategory),
                     rate === undefined
                         ? null
-                        : el("cbc:Percent", formatNumber(zeroRated ? 0 : rate)),
-                    group("cac:TaxScheme", [el("cbc:ID", "VAT")]),
+                        : xml_el("cbc:Percent", totals_formatNumber(zeroRated ? 0 : rate)),
+                    xml_group("cac:TaxScheme", [xml_el("cbc:ID", "VAT")]),
                 ]),
-                ...(line.itemAttributes ?? []).map((attribute) => groupAlways("cac:AdditionalItemProperty", [
-                    el("cbc:Name", attribute.name),
-                    el("cbc:Value", attribute.value),
+                ...(line.itemAttributes ?? []).map((attribute) => xml_groupAlways("cac:AdditionalItemProperty", [
+                    xml_el("cbc:Name", attribute.name),
+                    xml_el("cbc:Value", attribute.value),
                 ])),
             ]),
             // cac:Price — schema order: PriceAmount, BaseQuantity, cac:AllowanceCharge.
-            groupAlways("cac:Price", [
+            xml_groupAlways("cac:Price", [
                 // BT-146. `formatPrice`, never `formatAmount`: EN 16931 puts no
                 // two-decimal cap on a unit price (finding 7).
-                el("cbc:PriceAmount", formatPrice(line.unitPrice), {
+                xml_el("cbc:PriceAmount", totals_formatPrice(line.unitPrice), {
                     currencyID: currency,
                 }),
                 line.baseQuantity === undefined
                     ? null
-                    : el("cbc:BaseQuantity", formatQuantity(line.baseQuantity), {
+                    : xml_el("cbc:BaseQuantity", totals_formatQuantity(line.baseQuantity), {
                         unitCode: line.unitCode,
                     }),
                 priceAllowance,
@@ -65614,8 +67318,8 @@ function generateXRechnungUBL(input, options = {}) {
     // InstructionID, InstructionNote, PaymentID, cac:CardAccount,
     // cac:PayerFinancialAccount, cac:PayeeFinancialAccount, cac:PaymentMandate.
     const paymentMeans = inv.payment
-        ? groupAlways("cac:PaymentMeans", [
-            el("cbc:PaymentMeansCode", inv.payment.meansCode, {
+        ? xml_groupAlways("cac:PaymentMeans", [
+            xml_el("cbc:PaymentMeansCode", inv.payment.meansCode, {
                 name: inv.payment.meansName,
             }),
             // BT-9 on a credit note. UBL's CreditNote has no cbc:DueDate of its
@@ -65630,16 +67334,16 @@ function generateXRechnungUBL(input, options = {}) {
             // so there is no lawful cac:PaymentMeans to hang it off. That case is
             // reported to the caller as ATW-CREDIT-NOTE-DUE-DATE-UNBOUND rather
             // than silently dropped.
-            creditNote ? el("cbc:PaymentDueDate", inv.dueDate) : null,
-            el("cbc:PaymentID", inv.payment.remittanceInformation),
+            creditNote ? xml_el("cbc:PaymentDueDate", inv.dueDate) : null,
+            xml_el("cbc:PaymentID", inv.payment.remittanceInformation),
             inv.payment.card
-                ? groupAlways("cac:CardAccount", [
-                    el("cbc:PrimaryAccountNumberID", inv.payment.card.primaryAccountNumber),
+                ? xml_groupAlways("cac:CardAccount", [
+                    xml_el("cbc:PrimaryAccountNumberID", inv.payment.card.primaryAccountNumber),
                     // cbc:NetworkID is mandatory in UBL's CardAccountType and carries
                     // no EN 16931 business term; "NA" is what the Peppol and KoSIT
                     // example documents use.
-                    el("cbc:NetworkID", "NA"),
-                    el("cbc:HolderName", inv.payment.card.holderName),
+                    xml_el("cbc:NetworkID", "NA"),
+                    xml_el("cbc:HolderName", inv.payment.card.holderName),
                 ])
                 : null,
             // Blank-aware, not truthy: `iban: "   "` is truthy, so this used to
@@ -65651,22 +67355,22 @@ function generateXRechnungUBL(input, options = {}) {
             // forbid. The generator and the rules must agree on what "present"
             // means, and `blank()` is the definition everywhere else.
             inv.payment.iban?.trim()
-                ? groupAlways("cac:PayeeFinancialAccount", [
-                    el("cbc:ID", inv.payment.iban),
-                    el("cbc:Name", inv.payment.accountName),
+                ? xml_groupAlways("cac:PayeeFinancialAccount", [
+                    xml_el("cbc:ID", inv.payment.iban),
+                    xml_el("cbc:Name", inv.payment.accountName),
                     inv.payment.bic
-                        ? group("cac:FinancialInstitutionBranch", [
-                            el("cbc:ID", inv.payment.bic),
+                        ? xml_group("cac:FinancialInstitutionBranch", [
+                            xml_el("cbc:ID", inv.payment.bic),
                         ])
                         : null,
                 ])
                 : null,
             inv.payment.directDebit
-                ? groupAlways("cac:PaymentMandate", [
-                    el("cbc:ID", inv.payment.directDebit.mandateReference),
+                ? xml_groupAlways("cac:PaymentMandate", [
+                    xml_el("cbc:ID", inv.payment.directDebit.mandateReference),
                     inv.payment.directDebit.debitedAccount
-                        ? group("cac:PayerFinancialAccount", [
-                            el("cbc:ID", inv.payment.directDebit.debitedAccount),
+                        ? xml_group("cac:PayerFinancialAccount", [
+                            xml_el("cbc:ID", inv.payment.directDebit.debitedAccount),
                         ])
                         : null,
                 ])
@@ -65679,70 +67383,70 @@ function generateXRechnungUBL(input, options = {}) {
     // cac:DeliveryParty.
     const deliverTo = inv.deliverTo;
     const delivery = inv.deliveryDate || deliverTo || inv.deliverToName
-        ? groupAlways("cac:Delivery", [
-            el("cbc:ActualDeliveryDate", inv.deliveryDate),
+        ? xml_groupAlways("cac:Delivery", [
+            xml_el("cbc:ActualDeliveryDate", inv.deliveryDate),
             deliverTo || inv.deliverToLocationId
-                ? groupAlways("cac:DeliveryLocation", [
+                ? xml_groupAlways("cac:DeliveryLocation", [
                     inv.deliverToLocationId
-                        ? el("cbc:ID", inv.deliverToLocationId.value, {
+                        ? xml_el("cbc:ID", inv.deliverToLocationId.value, {
                             schemeID: inv.deliverToLocationId.schemeId,
                         })
                         : null,
                     deliverTo
-                        ? group("cac:Address", [
-                            el("cbc:StreetName", deliverTo.line1),
-                            el("cbc:AdditionalStreetName", deliverTo.line2),
-                            el("cbc:CityName", deliverTo.city),
-                            el("cbc:PostalZone", deliverTo.postalCode),
-                            el("cbc:CountrySubentity", deliverTo.countrySubdivision),
-                            group("cac:Country", [
-                                el("cbc:IdentificationCode", deliverTo.countryCode?.toUpperCase()),
+                        ? xml_group("cac:Address", [
+                            xml_el("cbc:StreetName", deliverTo.line1),
+                            xml_el("cbc:AdditionalStreetName", deliverTo.line2),
+                            xml_el("cbc:CityName", deliverTo.city),
+                            xml_el("cbc:PostalZone", deliverTo.postalCode),
+                            xml_el("cbc:CountrySubentity", deliverTo.countrySubdivision),
+                            xml_group("cac:Country", [
+                                xml_el("cbc:IdentificationCode", deliverTo.countryCode?.toUpperCase()),
                             ]),
                         ])
                         : null,
                 ])
                 : null,
             inv.deliverToName
-                ? group("cac:DeliveryParty", [
-                    group("cac:PartyName", [el("cbc:Name", inv.deliverToName)]),
+                ? xml_group("cac:DeliveryParty", [
+                    xml_group("cac:PartyName", [xml_el("cbc:Name", inv.deliverToName)]),
                 ])
                 : null,
         ])
         : null;
-    const monetaryTotal = groupAlways("cac:LegalMonetaryTotal", [
-        el("cbc:LineExtensionAmount", formatAmount(totals.lineExtensionAmount), {
+    const monetaryTotal = xml_groupAlways("cac:LegalMonetaryTotal", [
+        xml_el("cbc:LineExtensionAmount", totals_formatAmount(totals.lineExtensionAmount), {
             currencyID: currency,
         }),
-        el("cbc:TaxExclusiveAmount", formatAmount(totals.taxExclusiveAmount), {
+        xml_el("cbc:TaxExclusiveAmount", totals_formatAmount(totals.taxExclusiveAmount), {
             currencyID: currency,
         }),
-        el("cbc:TaxInclusiveAmount", formatAmount(totals.taxInclusiveAmount), {
+        xml_el("cbc:TaxInclusiveAmount", totals_formatAmount(totals.taxInclusiveAmount), {
             currencyID: currency,
         }),
         // BT-107 / BT-108 are emitted only when there is something to disclose.
         // BR-CO-13's schematron branches on their presence, and a 0.00 total for a
         // document that has no allowances asserts a fact rather than omitting one.
         (inv.allowances ?? []).length > 0
-            ? el("cbc:AllowanceTotalAmount", formatAmount(totals.allowanceTotalAmount), {
+            ? xml_el("cbc:AllowanceTotalAmount", totals_formatAmount(totals.allowanceTotalAmount), {
                 currencyID: currency,
             })
             : null,
         (inv.charges ?? []).length > 0
-            ? el("cbc:ChargeTotalAmount", formatAmount(totals.chargeTotalAmount), {
+            ? xml_el("cbc:ChargeTotalAmount", totals_formatAmount(totals.chargeTotalAmount), {
                 currencyID: currency,
             })
             : null,
         inv.paidAmount === undefined
             ? null
-            : el("cbc:PrepaidAmount", formatAmount(totals.paidAmount), {
+            : xml_el("cbc:PrepaidAmount", totals_formatAmount(totals.paidAmount), {
                 currencyID: currency,
             }),
         inv.roundingAmount === undefined
             ? null
-            : el("cbc:PayableRoundingAmount", formatAmount(totals.roundingAmount), {
+            : xml_el("cbc:PayableRoundingAmount", totals_formatAmount(totals.roundingAmount), {
                 currencyID: currency,
             }),
-        el("cbc:PayableAmount", formatAmount(totals.payableAmount), {
+        xml_el("cbc:PayableAmount", totals_formatAmount(totals.payableAmount), {
             currencyID: currency,
         }),
     ]);
@@ -65751,56 +67455,56 @@ function generateXRechnungUBL(input, options = {}) {
     // XSD rejection rather than a business-rule finding — the schema check runs
     // first, so the report says "invalid content" and names no BT at all.
     const despatchReference = inv.despatchAdviceReference
-        ? group("cac:DespatchDocumentReference", [
-            el("cbc:ID", inv.despatchAdviceReference),
+        ? xml_group("cac:DespatchDocumentReference", [
+            xml_el("cbc:ID", inv.despatchAdviceReference),
         ])
         : null;
     const receiptReference = inv.receivingAdviceReference
-        ? group("cac:ReceiptDocumentReference", [
-            el("cbc:ID", inv.receivingAdviceReference),
+        ? xml_group("cac:ReceiptDocumentReference", [
+            xml_el("cbc:ID", inv.receivingAdviceReference),
         ])
         : null;
     const originatorReference = inv.tenderOrLotReference
-        ? group("cac:OriginatorDocumentReference", [
-            el("cbc:ID", inv.tenderOrLotReference),
+        ? xml_group("cac:OriginatorDocumentReference", [
+            xml_el("cbc:ID", inv.tenderOrLotReference),
         ])
         : null;
     const contractReference = inv.contractReference
-        ? group("cac:ContractDocumentReference", [
-            el("cbc:ID", inv.contractReference),
+        ? xml_group("cac:ContractDocumentReference", [
+            xml_el("cbc:ID", inv.contractReference),
         ])
         : null;
     // BT-18 shares cac:AdditionalDocumentReference with BG-24 and is told apart
     // by DocumentTypeCode 130.
     const additionalReferences = [
         inv.invoicedObjectIdentifier
-            ? groupAlways("cac:AdditionalDocumentReference", [
-                el("cbc:ID", inv.invoicedObjectIdentifier.value, {
+            ? xml_groupAlways("cac:AdditionalDocumentReference", [
+                xml_el("cbc:ID", inv.invoicedObjectIdentifier.value, {
                     schemeID: inv.invoicedObjectIdentifier.schemeId,
                 }),
-                el("cbc:DocumentTypeCode", generate_INVOICED_OBJECT_DOCUMENT_TYPE_CODE),
+                xml_el("cbc:DocumentTypeCode", generate_INVOICED_OBJECT_DOCUMENT_TYPE_CODE),
             ])
             : null,
         ...(inv.supportingDocuments ?? []).map(supportingDocumentNode),
     ];
     const commonHead = [
-        el("cbc:CustomizationID", customizationId),
-        el("cbc:ProfileID", profileId),
-        el("cbc:ID", inv.invoiceNumber),
-        el("cbc:IssueDate", inv.issueDate),
+        xml_el("cbc:CustomizationID", customizationId),
+        xml_el("cbc:ProfileID", profileId),
+        xml_el("cbc:ID", inv.invoiceNumber),
+        xml_el("cbc:IssueDate", inv.issueDate),
     ];
     const commonAfterTypeCode = [
-        el("cbc:DocumentCurrencyCode", currency),
-        el("cbc:TaxCurrencyCode", taxCurrency),
-        el("cbc:AccountingCost", inv.buyerAccountingReference),
-        el("cbc:BuyerReference", inv.buyerReference),
+        xml_el("cbc:DocumentCurrencyCode", currency),
+        xml_el("cbc:TaxCurrencyCode", taxCurrency),
+        xml_el("cbc:AccountingCost", inv.buyerAccountingReference),
+        xml_el("cbc:BuyerReference", inv.buyerReference),
         inv.invoicingPeriod
             ? periodNode("cac:InvoicePeriod", inv.invoicingPeriod)
             : null,
         inv.orderReference || inv.salesOrderReference
-            ? groupAlways("cac:OrderReference", [
-                el("cbc:ID", inv.orderReference),
-                el("cbc:SalesOrderID", inv.salesOrderReference),
+            ? xml_groupAlways("cac:OrderReference", [
+                xml_el("cbc:ID", inv.orderReference),
+                xml_el("cbc:SalesOrderID", inv.salesOrderReference),
             ])
             : null,
         // BG-3. The same element on both documents: EN 16931 binds the preceding
@@ -65808,25 +67512,25 @@ function generateXRechnungUBL(input, options = {}) {
         // whichever document is doing the referencing, and UBL-CR-039 forbids the
         // CreditNoteDocumentReference sibling outright. A credit note pointing at
         // the invoice it corrects is the ordinary case, and this is where it goes.
-        ...(inv.precedingInvoices ?? []).map((reference) => groupAlways("cac:BillingReference", [
-            groupAlways("cac:InvoiceDocumentReference", [
-                el("cbc:ID", reference.invoiceNumber),
-                el("cbc:IssueDate", reference.issueDate),
+        ...(inv.precedingInvoices ?? []).map((reference) => xml_groupAlways("cac:BillingReference", [
+            xml_groupAlways("cac:InvoiceDocumentReference", [
+                xml_el("cbc:ID", reference.invoiceNumber),
+                xml_el("cbc:IssueDate", reference.issueDate),
             ]),
         ])),
         despatchReference,
         receiptReference,
     ];
     // Root children, in the sequence order of whichever document this is.
-    const root = groupAlways(creditNote ? "ubl:CreditNote" : "ubl:Invoice", [
+    const root = xml_groupAlways(creditNote ? "ubl:CreditNote" : "ubl:Invoice", [
         ...commonHead,
         // The credit note has no cbc:DueDate (BT-9 moved into cac:PaymentMeans
         // above) and puts cbc:TaxPointDate before the type code.
-        creditNote ? null : el("cbc:DueDate", inv.dueDate),
-        creditNote ? el("cbc:TaxPointDate", inv.taxPointDate) : null,
-        el(creditNote ? "cbc:CreditNoteTypeCode" : "cbc:InvoiceTypeCode", typeCode),
-        el("cbc:Note", note),
-        creditNote ? null : el("cbc:TaxPointDate", inv.taxPointDate),
+        creditNote ? null : xml_el("cbc:DueDate", inv.dueDate),
+        creditNote ? xml_el("cbc:TaxPointDate", inv.taxPointDate) : null,
+        xml_el(creditNote ? "cbc:CreditNoteTypeCode" : "cbc:InvoiceTypeCode", typeCode),
+        xml_el("cbc:Note", note),
+        creditNote ? null : xml_el("cbc:TaxPointDate", inv.taxPointDate),
         ...commonAfterTypeCode,
         // Contract and Additional come before Originator on a credit note and
         // after it on an invoice. BT-11 (cac:ProjectReference) exists only on the
@@ -65839,33 +67543,33 @@ function generateXRechnungUBL(input, options = {}) {
                 contractReference,
                 ...additionalReferences,
                 inv.projectReference
-                    ? group("cac:ProjectReference", [
-                        el("cbc:ID", inv.projectReference),
+                    ? xml_group("cac:ProjectReference", [
+                        xml_el("cbc:ID", inv.projectReference),
                     ])
                     : null,
             ]),
-        groupAlways("cac:AccountingSupplierParty", [
+        xml_groupAlways("cac:AccountingSupplierParty", [
             partyNode(inv.seller, {
                 sepaCreditorIdentifier: inv.payment?.directDebit?.creditorIdentifier,
             }),
         ]),
-        groupAlways("cac:AccountingCustomerParty", [partyNode(inv.buyer)]),
+        xml_groupAlways("cac:AccountingCustomerParty", [partyNode(inv.buyer)]),
         // cac:PayeeParty — BG-10. Not a full cac:Party wrapper: the element *is*
         // the party, so its children are PartyIdentification, PartyName,
         // PartyLegalEntity in that order.
         inv.payee
-            ? groupAlways("cac:PayeeParty", [
+            ? xml_groupAlways("cac:PayeeParty", [
                 inv.payee.identifier
-                    ? group("cac:PartyIdentification", [
-                        el("cbc:ID", inv.payee.identifier.value, {
+                    ? xml_group("cac:PartyIdentification", [
+                        xml_el("cbc:ID", inv.payee.identifier.value, {
                             schemeID: inv.payee.identifier.schemeId,
                         }),
                     ])
                     : null,
-                group("cac:PartyName", [el("cbc:Name", inv.payee.name)]),
+                xml_group("cac:PartyName", [xml_el("cbc:Name", inv.payee.name)]),
                 inv.payee.legalRegistrationId
-                    ? group("cac:PartyLegalEntity", [
-                        el("cbc:CompanyID", inv.payee.legalRegistrationId.value, {
+                    ? xml_group("cac:PartyLegalEntity", [
+                        xml_el("cbc:CompanyID", inv.payee.legalRegistrationId.value, {
                             schemeID: inv.payee.legalRegistrationId.schemeId,
                         }),
                     ])
@@ -65874,21 +67578,21 @@ function generateXRechnungUBL(input, options = {}) {
             : null,
         // cac:TaxRepresentativeParty — BG-11.
         inv.taxRepresentative
-            ? groupAlways("cac:TaxRepresentativeParty", [
-                group("cac:PartyName", [
-                    el("cbc:Name", inv.taxRepresentative.name),
+            ? xml_groupAlways("cac:TaxRepresentativeParty", [
+                xml_group("cac:PartyName", [
+                    xml_el("cbc:Name", inv.taxRepresentative.name),
                 ]),
                 addressNode("cac:PostalAddress", inv.taxRepresentative.address),
-                groupAlways("cac:PartyTaxScheme", [
-                    el("cbc:CompanyID", inv.taxRepresentative.vatId),
-                    group("cac:TaxScheme", [el("cbc:ID", "VAT")]),
+                xml_groupAlways("cac:PartyTaxScheme", [
+                    xml_el("cbc:CompanyID", inv.taxRepresentative.vatId),
+                    xml_group("cac:TaxScheme", [xml_el("cbc:ID", "VAT")]),
                 ]),
             ])
             : null,
         delivery,
         paymentMeans,
         inv.paymentTerms
-            ? group("cac:PaymentTerms", [el("cbc:Note", inv.paymentTerms)])
+            ? xml_group("cac:PaymentTerms", [xml_el("cbc:Note", inv.paymentTerms)])
             : null,
         ...(inv.allowances ?? []).map((entry) => documentAllowanceChargeNode(entry, false, currency)),
         ...(inv.charges ?? []).map((entry) => documentAllowanceChargeNode(entry, true, currency)),
@@ -65898,8 +67602,8 @@ function generateXRechnungUBL(input, options = {}) {
         // element rather than an attribute because BR-53 and BR-DEC-15 both look
         // for a TaxAmount whose @currencyID equals BT-6.
         taxCurrency && inv.taxAmountInAccountingCurrency !== undefined
-            ? groupAlways("cac:TaxTotal", [
-                el("cbc:TaxAmount", formatAmount(inv.taxAmountInAccountingCurrency), { currencyID: taxCurrency }),
+            ? xml_groupAlways("cac:TaxTotal", [
+                xml_el("cbc:TaxAmount", totals_formatAmount(inv.taxAmountInAccountingCurrency), { currencyID: taxCurrency }),
             ])
             : null,
         monetaryTotal,
@@ -65909,7 +67613,7 @@ function generateXRechnungUBL(input, options = {}) {
         "xmlns:cac": NS.cac,
         "xmlns:cbc": NS.cbc,
     });
-    return document(root, indent);
+    return xml_document(root, indent);
 }
 
 ;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/generate-cii.js
@@ -66155,7 +67859,7 @@ function allowanceChargeNode(entry, isCharge, taxCategory) {
         indicatorNode("ram:ChargeIndicator", isCharge),
         entry.percentage === undefined
             ? null
-            : el("ram:CalculationPercent", formatNumber(entry.percentage)),
+            : el("ram:CalculationPercent", formatPrice(entry.percentage)),
         entry.baseAmount === undefined
             ? null
             : el("ram:BasisAmount", formatAmount(entry.baseAmount)),
@@ -66332,7 +68036,7 @@ function generateCii(input, options = {}) {
                         groupAlways("ram:AppliedTradeAllowanceCharge", [
                             indicatorNode("ram:ChargeIndicator", false),
                             // BT-147, the discount off that price.
-                            el("ram:ActualAmount", formatPrice(line.priceDiscount ?? line.grossUnitPrice - line.unitPrice)),
+                            el("ram:ActualAmount", formatPriceDiscount(line.grossUnitPrice, line.unitPrice, line.priceDiscount)),
                         ]),
                     ]),
                 groupAlways("ram:NetPriceProductTradePrice", [
@@ -66712,7 +68416,669 @@ function generateCii(input, options = {}) {
     return document(root, indent);
 }
 
+;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/xml-reader.js
+/**
+ * Bookkeeping shared by the two document readers.
+ *
+ * `parse.ts` (UBL) and `parse-cii.ts` (CII) walk completely different element
+ * vocabularies, but they owe the caller the same promise: **nothing is dropped
+ * silently**. That promise is this class. It records which elements were read
+ * into the model, which containers were walked into, and — at the end — reports
+ * every element nobody claimed.
+ *
+ * It does no XML parsing of its own. Both readers get their tree from
+ * `parseXml` in `xml-parse.ts`, which is the one hardened parser in this
+ * package and the only place the security limits live.
+ */
+
+/** Strip XML S at the edges only. JS trim() also hides invalid NBSPs. */
+function trimXmlSpace(value) {
+    let start = 0, end = value.length;
+    const space = " \t\r\n";
+    while (start < end && space.includes(value[start]))
+        start++;
+    while (end > start && space.includes(value[end - 1]))
+        end--;
+    return value.slice(start, end);
+}
+/**
+ * The lexical space of `xs:decimal`, as XML Schema Part 2 writes it:
+ * `(\+|-)?([0-9]+(\.[0-9]*)?|\.[0-9]+)`.
+ *
+ * `12.` and `.5` really are valid — the fractional part may be empty on either
+ * side of the dot, though only one side at a time — so they are accepted here
+ * and turned into 12 and 0.5. An exponent is not; nor is a hex or binary
+ * prefix, a leading `0o`, `Infinity`, `NaN`, a thousands separator, or a space
+ * anywhere inside the value.
+ */
+const XS_DECIMAL = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/;
+/**
+ * Text from a document → a number, but only for text `xs:decimal` accepts.
+ *
+ * WHY NOT `Number()`. Every monetary amount, quantity, percentage and factor in
+ * both EN 16931 syntaxes is typed `xs:decimal` in the XSD, and JavaScript's
+ * `Number()` reads a strictly larger set of strings than that type does:
+ * `Number("1e2")` is 100, `Number("0x1F")` is 31, `Number("0b101")` is 5,
+ * `Number("Infinity")` is infinite, and `Number("")` is 0. None of those five
+ * documents survives XML Schema validation — KoSIT rejects each of them as
+ * `cvc-datatype-valid.1.2.1`, before a single schematron rule is evaluated —
+ * so reading the value anyway produced the worst answer a validator can give:
+ * clean arithmetic, `valid: true`, on a file the authority refuses. A value
+ * this function turns down is left out of the model and reported, which lands
+ * the document on the same side of the verdict as the official tool.
+ *
+ * A lexically valid decimal too large for a double (309 digits and up) is also
+ * turned down. It is a real `xs:decimal` and XML Schema is happy with it, but
+ * this library's arithmetic is IEEE-754 and `Infinity` would poison every total
+ * it touches; refusing it is the honest failure, and `decimalRejectionReason`
+ * says which of the two things went wrong.
+ */
+function parseXsDecimal(raw) {
+    if (!XS_DECIMAL.test(raw))
+        return undefined;
+    const value = Number(raw);
+    return Number.isFinite(value) ? value : undefined;
+}
+/**
+ * How many digits an xs:decimal lexical form carries after the decimal point.
+ *
+ * ⚠ TRAILING ZEROS COUNT, and that is not an oversight. The BR-DEC rules test
+ * `string-length(substring-after(., '.')) <= 2` on the serialised text, so
+ * `1500.000000` is six decimals to the regulator even though it is numerically
+ * identical to `1500`. Counting the "significant" decimals instead would make
+ * the rule unable to fire on the one document shape it exists to catch — a
+ * ledger that serialises everything at six places — which is exactly the
+ * silent-accept our own benchmark corpus probes with
+ * `adv-huge-decimal-precision.xml`.
+ *
+ * The value is expected to already be in the xs:decimal lexical space (no
+ * exponent, one dot at most); a sign is skipped and anything else is measured
+ * as written.
+ */
+function countLexicalDecimals(lexical) {
+    const text = lexical.trim().replace(/^[+-]/, "");
+    const dot = text.indexOf(".");
+    return dot === -1 ? 0 : text.length - dot - 1;
+}
+/**
+ * Why `parseXsDecimal` turned this text down, in words for the person who wrote
+ * the document.
+ *
+ * Three different mistakes, and the middle one is the reason this exists rather
+ * than a single sentence: `1e2` and `0x1F` are numbers to JavaScript and not to
+ * XML Schema, so "is not a number" would read as wrong to anyone who pasted the
+ * value into a console. It is not that the text means nothing — it is that it
+ * means nothing *here*, and the reader has to say which.
+ *
+ * It stops at the diagnosis and never says what was done about it. What was
+ * done differs by call site — a total is left out, a quantity falls back to 0 —
+ * so each one appends its own sentence, and none of them ends up claiming both.
+ */
+function decimalRejectionReason(raw) {
+    const seen = JSON.stringify(raw.slice(0, 40));
+    if (XS_DECIMAL.test(raw)) {
+        return (`${seen} is a valid xs:decimal, but it has more digits than a 64-bit ` +
+            `floating-point number can hold, so it would arrive as Infinity and poison every ` +
+            `total computed from it.`);
+    }
+    if (Number.isFinite(Number(raw))) {
+        return (`${seen} is not a valid xs:decimal. JavaScript would read it as ` +
+            `${String(Number(raw))}, but XML Schema would not: an xs:decimal is an optional ` +
+            `sign, digits, and at most one dot — no exponent, no 0x or 0b prefix, no ` +
+            `Infinity. The official validator rejects this document at the XML Schema step ` +
+            `as cvc-datatype-valid.1.2.1, so reading the value anyway would report clean ` +
+            `arithmetic on a file the authority refuses.`);
+    }
+    return `${seen} is not a number.`;
+}
+/** The sentence every value-reading site appends when it turns a value down. */
+const VALUE_LEFT_OUT = "The value was left out of the invoice rather than guessed at.";
+class TreeReader {
+    unmapped = [];
+    consumed = new WeakSet();
+    visited = new WeakSet();
+    /** Mark a container as walked into; its leftover children get reported. */
+    enter(el) {
+        if (el)
+            this.visited.add(el);
+        return el;
+    }
+    /** Mark an element as read into the model. */
+    use(el) {
+        this.consumed.add(el);
+        return el;
+    }
+    /** Record an element as not carried over, and stop it being reported twice. */
+    note(el, kind, reason) {
+        this.consumed.add(el);
+        this.unmapped.push({
+            path: el.path,
+            name: el.qname,
+            namespace: el.namespace,
+            kind,
+            reason,
+            ...(el.children.length === 0 && el.text !== ""
+                ? { text: el.text.slice(0, 200) }
+                : {}),
+        });
+    }
+    /**
+     * A leaf that turns out to hold child elements.
+     *
+     * `el.text` is `""` for any element with children — `parseXml` refuses mixed
+     * content and leaves a container's text empty — so reading such an element as
+     * a value yields an empty string *and* loses everything inside it. Marking it
+     * consumed used to stop `sweep` from ever mentioning the content:
+     * `<ram:ID><x:real>2026-000142</x:real></ram:ID>` produced
+     * `invoiceNumber === ""` with `x:real` reported nowhere, which is precisely
+     * the "nothing is dropped silently" promise this class exists to keep.
+     *
+     * It is now reported twice over: once for the container, saying the value
+     * came back empty, and once per child through the ordinary sweep.
+     */
+    noteContainerReadAsLeaf(el) {
+        this.visited.add(el);
+        this.unmapped.push({
+            path: el.path,
+            name: el.qname,
+            namespace: el.namespace,
+            kind: "unknown",
+            reason: `<${el.qname}> was read as a text value, but it contains ${el.children.length} ` +
+                `child element(s). An element with children has no text of its own, so the ` +
+                `value read from it is empty. Neither EN 16931 syntax nests elements here; the ` +
+                `content below is listed separately.`,
+        });
+    }
+    /** First matching child element, marked as read — for attribute access. */
+    leafEl(parent, namespace, local) {
+        this.visited.add(parent);
+        const el = firstChild(parent, namespace, local);
+        if (el) {
+            this.consumed.add(el);
+            if (el.children.length > 0)
+                this.noteContainerReadAsLeaf(el);
+        }
+        return el;
+    }
+    /** Text of the first matching child, marked as read. Verbatim. */
+    leaf(parent, namespace, local) {
+        return this.leafEl(parent, namespace, local)?.text;
+    }
+    /** Every matching child, each marked as read. */
+    leafAll(parent, namespace, local) {
+        this.visited.add(parent);
+        const found = childrenNamed(parent, namespace, local);
+        for (const el of found) {
+            this.consumed.add(el);
+            if (el.children.length > 0)
+                this.noteContainerReadAsLeaf(el);
+        }
+        return found;
+    }
+    /** First matching child, marked as walked into rather than read. */
+    group(parent, namespace, local) {
+        this.visited.add(parent);
+        const el = firstChild(parent, namespace, local);
+        if (el)
+            this.visited.add(el);
+        return el;
+    }
+    /** Every matching child, each marked as walked into. */
+    groupAll(parent, namespace, local) {
+        this.visited.add(parent);
+        const found = childrenNamed(parent, namespace, local);
+        for (const el of found)
+            this.visited.add(el);
+        return found;
+    }
+    /** A number, or `undefined` — an unreadable one is reported, never guessed. */
+    number(parent, namespace, local) {
+        return this.numberAt(parent, namespace, local)?.value;
+    }
+    /**
+     * The same read, with the document's own lexical form kept beside the value.
+     *
+     * The BR-DEC family is written against the *serialised* decimal —
+     * `string-length(substring-after(., '.')) <= 2` — and a number cannot answer
+     * that question. `1500.000000` and `1500` parse to the identical double, so
+     * every caller that went through {@link number} lost the only evidence the
+     * rule cares about, and a line net amount written with six decimal places
+     * validated clean here while the CEN schematron rejected it under BR-DEC-23.
+     * Callers that map an element to a business term with a BR-DEC rule use this
+     * and record {@link countLexicalDecimals} of `lexical`.
+     */
+    numberAt(parent, namespace, local) {
+        const el = this.leafEl(parent, namespace, local);
+        if (!el)
+            return undefined;
+        const raw = el.text.trim();
+        if (raw === "")
+            return undefined;
+        // Trimmed, then measured against the xs:decimal lexical space rather than
+        // handed to Number(). XML whitespace around a value is collapsed away by
+        // the schema processor too, so the trim is faithful; everything inside the
+        // value is not, and `1e2` or `0x1F` reaching the model was a silent
+        // false-valid path. See `parseXsDecimal`.
+        const value = parseXsDecimal(raw);
+        if (value === undefined) {
+            this.note(el, "unknown", `${decimalRejectionReason(raw)} ${VALUE_LEFT_OUT}`);
+            return undefined;
+        }
+        return { value, lexical: el.text, xpath: el.path };
+    }
+    /** Walk the tree and report every element nobody claimed. */
+    sweep(root) {
+        const walk = (el) => {
+            if (!this.visited.has(el))
+                return;
+            for (const child of el.children) {
+                // `visited` is checked BEFORE `consumed`, so an element that is both —
+                // a leaf read for its text that turned out to have children — still
+                // gets walked into. The other order hid that content completely.
+                if (this.visited.has(child)) {
+                    walk(child);
+                    continue;
+                }
+                if (this.consumed.has(child))
+                    continue;
+                this.unmapped.push({
+                    path: child.path,
+                    name: child.qname,
+                    namespace: child.namespace,
+                    kind: "unknown",
+                    reason: "This parser has no field for this element, so neither it nor anything " +
+                        "inside it reached the invoice object.",
+                    ...(child.children.length === 0 && child.text !== ""
+                        ? { text: child.text.slice(0, 200) }
+                        : {}),
+                });
+            }
+        };
+        walk(root);
+    }
+}
+/** Drop a key rather than setting it to undefined, so objects stay comparable. */
+function set(target, key, value) {
+    if (value !== undefined)
+        target[key] = value;
+}
+
+;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/declared-totals.js
+/**
+ * The document totals as the *document* states them, and what to do when one of
+ * them is not there.
+ *
+ * WHY THIS MODULE EXISTS. Both parsers used to read the monetary total block
+ * with a line of the form `set(declared, "payableAmount", r.num(block, …))`,
+ * and `set` skips `undefined`. That is exactly right for a value the model
+ * derives and wrong for a value the document is *required* to state: an element
+ * that was absent, empty, or written `12,34` produced no declared total, and a
+ * rule cannot fire on a field that is not there. The document validated
+ * `valid: true` with zero findings while KoSIT rejected the same file — under
+ * `BR-12` for an absent BT-106, and under `cvc-datatype-valid.1.2.1` for
+ * anything the XML Schema cannot read as a decimal (see the matrix in
+ * `scripts/kosit-check.md`).
+ *
+ * So the readers now record the *absence* as a fact. `DeclaredTotals.defects`
+ * carries one entry per total that did not arrive as a number, with which term
+ * it was, why it did not arrive, and the exact text if there was any — and two
+ * rules read that array: `BR-12`/`BR-13`/`BR-14`/`BR-15` in `rules-core.ts` for
+ * the four mandatory terms, and `ATW-DECLARED-TOTAL-NOT-A-NUMBER` in
+ * `rules-decimals.ts` for text no reader can turn into a number.
+ *
+ * WHAT COUNTS AS UNREADABLE WIDENED IN 0.7.2, and it widened towards the
+ * validator rather than away from it. `12,34` was never the only text XML
+ * Schema turns down: `1e2`, `0x1F`, `0b101` and `Infinity` are all rejected as
+ * `cvc-datatype-valid.1.2.1` too, and all four are perfectly good numbers to
+ * JavaScript's `Number()`. So they used to pass straight into the model and the
+ * arithmetic validated clean on a document KoSIT refuses. Every total is now
+ * measured against the `xs:decimal` lexical space itself — see `parseXsDecimal`
+ * in `xml-reader.ts` — and anything outside it lands in the `"unreadable"`
+ * state with the rest.
+ *
+ * NOTHING HERE CHANGES THE JSON PATH. A caller building an `InvoiceInput` by
+ * hand never produces a defect — omitting `declaredTotals.payableAmount` means
+ * "compute it for me", which is the whole point of the model, and the library
+ * still does. Only a reader that has seen a document knows the difference
+ * between "I did not supply this" and "the document does not contain it", and
+ * only a reader writes this array.
+ *
+ * Term table and mandatory/optional split from EN 16931 and the two syntax
+ * bindings; rule texts from `ubl/schematron/abstract/EN16931-model.sch`,
+ * ConnectingEurope/eInvoicing-EN16931 @ validation-1.3.16.
+ */
+
+/**
+ * The six totals both monetary total blocks carry, in UBL document order.
+ *
+ * BT-110 and BT-111 are NOT here, and that is a placement decision rather than
+ * an omission: in UBL the VAT total lives in `cac:TaxTotal`, a different block
+ * entirely, and in CII the same element has to be told apart from BT-111 by
+ * position and `@currencyID` before anyone knows which term it is. Neither fits
+ * the "walk one block, one local name per term" loop that reads these six. They
+ * are in `TAX_TOTAL_TERMS` below, read by the two parsers at the place where the
+ * ambiguity is resolved, and reported by exactly the same rules.
+ *
+ * The optional prepaid and rounding amounts belong on InvoiceInput and
+ * use the same defect and precision handling via readSettlementAmounts.
+ */
+const DECLARED_TOTAL_TERMS = [
+    {
+        key: "lineExtensionAmount",
+        field: "BT-106",
+        label: "Sum of Invoice line net amounts",
+        presenceRule: "BR-12",
+        ubl: "LineExtensionAmount",
+        cii: "LineTotalAmount",
+        why: "It is the anchor the rest of the totals are derived from: BT-109 starts here, and BR-CO-10 checks it against the lines.",
+    },
+    {
+        key: "taxExclusiveAmount",
+        field: "BT-109",
+        label: "Invoice total amount without VAT",
+        presenceRule: "BR-13",
+        ubl: "TaxExclusiveAmount",
+        cii: "TaxBasisTotalAmount",
+        why: "It is the figure the buyer books as expenditure, separately from the VAT they may reclaim.",
+    },
+    {
+        key: "taxInclusiveAmount",
+        field: "BT-112",
+        label: "Invoice total amount with VAT",
+        presenceRule: "BR-14",
+        ubl: "TaxInclusiveAmount",
+        cii: "GrandTotalAmount",
+        why: "It is the gross value of the supply, and BR-CO-15 ties it to BT-109 + BT-110.",
+    },
+    {
+        key: "allowanceTotalAmount",
+        field: "BT-107",
+        label: "Sum of allowances on document level",
+        ubl: "AllowanceTotalAmount",
+        cii: "AllowanceTotalAmount",
+        why: "It is optional: a document with no document-level allowance states no allowance total.",
+    },
+    {
+        key: "chargeTotalAmount",
+        field: "BT-108",
+        label: "Sum of charges on document level",
+        ubl: "ChargeTotalAmount",
+        cii: "ChargeTotalAmount",
+        why: "It is optional: a document with no document-level charge states no charge total.",
+    },
+    {
+        key: "payableAmount",
+        field: "BT-115",
+        label: "Amount due for payment",
+        presenceRule: "BR-15",
+        ubl: "PayableAmount",
+        cii: "DuePayableAmount",
+        why: "It is the only figure on the document that says what to actually pay — it differs from BT-112 whenever a prepayment (BT-113) or a rounding amount (BT-114) applies.",
+    },
+];
+/**
+ * The two VAT totals, which live outside the monetary total block.
+ *
+ * WHY THEY ARE HERE AT ALL. Until 0.7.2 the VAT total was read with a bare
+ * `Number()` and a silent failure on both sides: UBL had
+ * `if (Number.isFinite(value)) declared.taxAmount = value;` with no else, and
+ * CII had `if (!Number.isFinite(value)) continue;`. The element was already
+ * consumed by then, so the unmapped sweep never mentioned it either. A
+ * `<cbc:TaxAmount>12,34</cbc:TaxAmount>` therefore left `declared.taxAmount`
+ * undefined, BR-CO-14 has nothing to compare when BT-110 is not a number, and
+ * the document came back `valid: true` with zero findings — while KoSIT
+ * rejected the same file at the XML Schema step, `cvc-datatype-valid.1.2.1`.
+ * That is exactly the defect class closed for BT-106/109/112/115 in 0.6.0, in
+ * the one place it was left open.
+ *
+ * NEITHER CARRIES A PRESENCE RULE, and neither should. EN 16931 has no BR-*
+ * presence rule for BT-110 — BR-12..15 cover the four totals of BG-22 and stop
+ * there — and BT-111 is conditional on BT-6 being stated at all. So an absent
+ * VAT total records no defect here, the same way BT-107 and BT-108 record none:
+ * this module reports what the document states unreadably, and does not invent
+ * a rule id for what it does not state. (An absent BT-110 is a real gap of its
+ * own — nothing then runs BR-CO-14 — but closing it needs a rule, not a reader,
+ * and inventing one silently under cover of a parser fix would be worse than
+ * leaving it named.)
+ */
+const TAX_TOTAL_TERMS = [
+    {
+        key: "taxAmount",
+        field: "BT-110",
+        label: "Invoice total VAT amount",
+        ubl: "TaxAmount",
+        cii: "TaxTotalAmount",
+        why: "It is the figure the buyer reclaims and the seller remits, and BR-CO-14 ties it to the sum of the VAT breakdown groups.",
+    },
+    {
+        key: "taxAmountInAccountingCurrency",
+        field: "BT-111",
+        label: "Invoice total VAT amount in accounting currency",
+        ubl: "TaxAmount",
+        cii: "TaxTotalAmount",
+        why: "It restates BT-110 in the VAT accounting currency (BT-6), which is the currency the tax authority is actually paid in.",
+    },
+];
+const SETTLEMENT_TERMS = [
+    {
+        key: "paidAmount", field: "BT-113", label: "Paid amount",
+        ubl: "PrepaidAmount", cii: "TotalPrepaidAmount",
+        why: "A deposit reduces the outstanding balance.",
+    },
+    {
+        key: "roundingAmount", field: "BT-114", label: "Rounding amount",
+        ubl: "PayableRoundingAmount", cii: "RoundingAmount",
+        why: "Rounding changes the amount the buyer should pay.",
+    },
+];
+// Omission is valid. If present, even zero must be a readable decimal
+// and the original spelling matters for the two-decimal limit.
+function readSettlementAmounts(r, block, syntax, ns, invoice, defects, overPrecise) {
+    for (const term of SETTLEMENT_TERMS) {
+        const el = r.leafEl(block, ns, term[syntax]);
+        if (!el)
+            continue;
+        const amount = readDeclaredTotalValue(r, el, term, el.path, defects, overPrecise);
+        if (amount !== undefined)
+            invoice[term.key] = amount;
+    }
+}
+/** The term for a declared total, by model key. */
+function declaredTotalTerm(key) {
+    return (DECLARED_TOTAL_TERMS.find((t) => t.key === key) ??
+        TAX_TOTAL_TERMS.find((t) => t.key === key) ??
+        SETTLEMENT_TERMS.find((t) => t.key === key));
+}
+/** BT-110, for the two parsers. Looked up rather than indexed, so a reorder is harmless. */
+const TAX_AMOUNT_TERM = TAX_TOTAL_TERMS.find((t) => t.key === "taxAmount");
+/** BT-111, the same amount restated in the VAT accounting currency. */
+const TAX_AMOUNT_ACCOUNTING_TERM = TAX_TOTAL_TERMS.find((t) => t.key === "taxAmountInAccountingCurrency");
+/** The longest text a defect will carry into a message. */
+const MAX_DEFECT_TEXT = 200;
+/** The three states a defect may be in. Anything else is not one of ours. */
+const DEFECT_STATES = new Set([
+    "absent",
+    "empty",
+    "unreadable",
+]);
+/**
+ * The defects a rule may act on, from an `InvoiceInput` that may be anything.
+ *
+ * WHY THIS IS DEFENSIVE AND NOT TRUSTING. `declaredTotals.defects` is written
+ * by the two readers and documented as theirs, but `InvoiceInput` is a public
+ * type and the JSON surfaces — `POST /v1/validate` with a JSON body, the MCP
+ * `validate_invoice` tool — will hand `validateInput` whatever the caller
+ * posted. Reading `defect.state` off a `null`, iterating a `defects` that is an
+ * object with a `length`, or calling `.split()` on an absent `xpath` all threw a
+ * `TypeError` out of `validateInput`, which is a 500 on a validation endpoint —
+ * and this library's standing policy, written on `ATW-DECLARED-TOTAL-NOT-FINITE`
+ * two rules down, is that bad input produces a finding rather than an
+ * exception. A crash is the one answer a validator must never give.
+ *
+ * MALFORMED ENTRIES ARE IGNORED RATHER THAN REPORTED, and that is a decision
+ * worth stating. The alternative was a finding of its own, which would follow
+ * the NOT-FINITE precedent — but `NaN` in `payableAmount` is a plausible
+ * accident of real arithmetic upstream, while a `defects` array with a `null` in
+ * it is not something any pipeline produces: the field is parser-written, and
+ * only a caller hand-building the model can get it wrong. The deciding argument
+ * is consistency inside one field: an unrecognised `state` has to be ignored
+ * (there is nothing true to say about `"banana"`), so a missing `key` and a
+ * `null` entry are ignored too. One rule for the whole field, no rule id for a
+ * mistake no invoice can make.
+ *
+ * What is checked, in order: the array itself, each entry being a plain object,
+ * the state being one of the three, and the key naming a term this build knows.
+ * `field` is deliberately NOT trusted — the term's own `field` is used, so a
+ * hand-written `{ key: "payableAmount", field: "BT-999" }` cannot put a wrong
+ * business term into a message. Duplicates are dropped, first entry wins: a
+ * term is in exactly one state, the readers write each one once, and two
+ * findings for one figure would read as the engine contradicting itself.
+ */
+function usableDefects(declared) {
+    const raw = declared?.defects;
+    if (!Array.isArray(raw))
+        return [];
+    const out = [];
+    const seen = new Set();
+    for (const entry of raw) {
+        if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+            continue;
+        }
+        const defect = entry;
+        if (typeof defect.state !== "string" ||
+            !DEFECT_STATES.has(defect.state)) {
+            continue;
+        }
+        if (typeof defect.key !== "string")
+            continue;
+        const term = declaredTotalTerm(defect.key);
+        if (!term || seen.has(term.key))
+            continue;
+        seen.add(term.key);
+        const xpath = typeof defect.xpath === "string" ? defect.xpath : "";
+        const text = typeof defect.text === "string" ? defect.text.slice(0, MAX_DEFECT_TEXT) : "";
+        out.push({
+            defect: {
+                key: term.key,
+                field: term.field,
+                state: defect.state,
+                ...(text !== "" ? { text } : {}),
+                xpath,
+            },
+            term,
+            text,
+            element: xpath.split("/").pop() || term.ubl,
+        });
+    }
+    return out;
+}
+/**
+ * Read one declared total out of a monetary total block, recording what went
+ * wrong when it does not come back as a number.
+ *
+ * The three failures are kept apart because they are three different mistakes,
+ * and the official validator treats them as two different *steps*: an absent
+ * element reaches the schematron and fails a BR-* presence rule, while an empty
+ * or unreadable one fails XML Schema validation first and never gets that far.
+ *
+ * The element is also noted as `unmapped` on the empty and unreadable paths, so
+ * the reader's older promise — nothing is dropped silently — is kept for the
+ * value as well as for the finding. `TreeReader.number` already did that for
+ * unreadable text and not for empty text; this closes that half too.
+ */
+function readDeclaredTotal(r, block, term, local, xpath, declared, defects, namespace, overPrecise) {
+    const el = block ? r.leafEl(block, namespace, local) : undefined;
+    if (!el) {
+        // An optional term that is not there is not a defect — it is a document
+        // that has nothing to declare.
+        if (term.presenceRule) {
+            defects.push({ key: term.key, field: term.field, state: "absent", xpath });
+        }
+        return;
+    }
+    const value = readDeclaredTotalValue(r, el, term, xpath, defects, overPrecise);
+    if (value !== undefined)
+        declared[term.key] = value;
+}
+/**
+ * Record an amount whose serialised form carries more than two decimals.
+ *
+ * One place, so the readers cannot disagree about what counts. Nothing is
+ * recorded for two decimals or fewer: the array is a list of violations, not a
+ * census of every amount in the document.
+ */
+function noteLexicalPrecision(into, field, lexical, xpath, where = {}) {
+    if (!into)
+        return;
+    // CEN BR-DEC-* uses string-length(substring-after(., '.')) on the
+    // original element. Leading whitespace is harmless. A trailing space
+    // after two fractional digits is a third character, even on a valid decimal.
+    const dot = lexical.indexOf(".");
+    const decimals = dot < 0 ? 0 : lexical.length - dot - 1;
+    if (decimals <= 2)
+        return;
+    into.push({
+        field,
+        decimals,
+        text: lexical.slice(0, 40),
+        xpath,
+        ...(where.line !== undefined ? { line: where.line } : {}),
+        ...(where.group !== undefined ? { group: where.group } : {}),
+    });
+}
+/**
+ * The same reading, on an element the caller has already found.
+ *
+ * The VAT totals need this shape. BT-110 and BT-111 are the same element name
+ * twice over — `cbc:TaxAmount` under two `cac:TaxTotal`s, `ram:TaxTotalAmount`
+ * twice inside one summation — and which is which is decided by position and
+ * `@currencyID`, which the parser has to look at before it knows what term it
+ * is holding. Asking `readDeclaredTotal` to find the element by name would find
+ * the wrong one, and calling `leafEl` a second time on an element already read
+ * would file its unmapped note twice. So the caller resolves the ambiguity,
+ * and this function does everything after it: the same empty and unreadable
+ * states, the same defect entries, the same unmapped notes.
+ *
+ * Returns the value on success and `undefined` on either failure, rather than
+ * assigning: BT-111 lands on `InvoiceInput`, not on `DeclaredTotals`, so there
+ * is no one field to assign to.
+ */
+function readDeclaredTotalValue(r, el, term, xpath, defects, overPrecise) {
+    const raw = el.text.trim();
+    if (raw === "") {
+        r.note(el, "unknown", `<${el.qname}> is empty, so the ${term.label} (${term.field}) was left out of ` +
+            `the invoice rather than read as zero. An empty element is not a zero: XML ` +
+            `Schema rejects it as a value of type xs:decimal.`);
+        defects.push({ key: term.key, field: term.field, state: "empty", xpath });
+        return undefined;
+    }
+    // `parseXsDecimal`, not `Number()`: the KoSIT error quoted at the top of this
+    // file is only the commonest half of the gap. `12,34` fails both readers, but
+    // `1e2` and `0x1F` are numbers to JavaScript and not to XML Schema, so they
+    // used to sail into the model and validate clean on a document rejected as
+    // cvc-datatype-valid.1.2.1 — the same false-valid, arrived at from the other
+    // direction.
+    const value = parseXsDecimal(raw);
+    if (value === undefined) {
+        r.note(el, "unknown", `${decimalRejectionReason(raw)} ${VALUE_LEFT_OUT}`);
+        defects.push({
+            key: term.key,
+            field: term.field,
+            state: "unreadable",
+            text: raw.slice(0, 200),
+            xpath,
+        });
+        return undefined;
+    }
+    // Readable, and possibly written at a precision no BR-DEC rule allows. The
+    // value is kept either way — an over-precise total is still the total the
+    // document states, and BR-CO-13 and friends have to compare it.
+    noteLexicalPrecision(overPrecise, term.field, el.text, xpath);
+    return value;
+}
+
 ;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/locate.js
+
 /**
  * Pointing a finding at the element in the caller's own file.
  *
@@ -66745,6 +69111,7 @@ function generateCii(input, options = {}) {
  * useful than pointing at the right child, and much more useful than pointing
  * confidently at the wrong one.
  */
+
 
 const UBL_NS = {
     cbc: "urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2",
@@ -67249,6 +69616,46 @@ const at = (el, exact) => ({
     path: el.path,
     exact,
 });
+// Only a discrepancy computed from the stated breakdown carries an index in
+// source order. Generic category findings can use a different grouping, so
+// retain the conservative "single" strategy for those in locateFinding.
+function locateAmount(c, root, syntax) {
+    const ubl = syntax === "ubl";
+    const { rsm, ram } = CII_NAMESPACES;
+    const cac = UBL_NS.cac, cbc = UBL_NS.cbc;
+    const only = (p, ns, local) => {
+        if (!p)
+            return;
+        const nodes = locate_childrenNamed(p, ns, local);
+        return nodes.length === 1 ? nodes[0] : undefined;
+    };
+    const settlement = ubl ? undefined :
+        only(only(root, rsm, "SupplyChainTradeTransaction"), ram, "ApplicableHeaderTradeSettlement");
+    const tax = ubl ? invoiceTaxTotal(root, c.currency, only(root, cbc, "TaxCurrencyCode")?.text.trim())?.primary : settlement;
+    const totals = ubl ? only(root, cac, "LegalMonetaryTotal") :
+        only(settlement, ram, "SpecifiedTradeSettlementHeaderMonetarySummation");
+    let leaf;
+    if (c.bt === "BT-116" || c.bt === "BT-117") {
+        if (tax && c.index !== undefined) {
+            const group = locate_childrenNamed(tax, ubl ? cac : ram, ubl ? "TaxSubtotal" : "ApplicableTradeTax")[c.index];
+            const basis = c.bt === "BT-116";
+            leaf = ubl ? only(group, cbc, basis ? "TaxableAmount" : "TaxAmount") :
+                only(group, ram, basis ? "BasisAmount" : "CalculatedAmount");
+        }
+    }
+    else if (c.bt === "BT-110") {
+        leaf = ubl ? only(tax, cbc, "TaxAmount") : only(totals, ram, "TaxTotalAmount");
+    }
+    else {
+        const term = DECLARED_TOTAL_TERMS.find(t => t.field === c.bt);
+        if (!term)
+            return;
+        leaf = only(totals, ubl ? cbc : ram, term[syntax]);
+    }
+    if (!leaf || leaf.children.length || !leaf.text.trim() || Number(leaf.text) !== Number(c.actual))
+        return { location: at(root, false), xpath: undefined };
+    return { location: at(leaf, true), xpath: leaf.path };
+}
 /**
  * Where a rule's path lands in a parsed document.
  *
@@ -67278,6 +69685,14 @@ function locateFinding(xpath, root, syntax) {
         return { location: at(el, exact), xpath: exact ? el.path + suffix : xpath };
     }
     if (syntax === "ubl") {
+        // Missing fields retain the intended path. The rule may be written
+        // against the invoice vocabulary even when this document is a credit.
+        if (root.namespace === CREDIT_NOTE_NS && first.local === "Invoice") {
+            xpath = xpath?.replace(/^\/ubl:Invoice(?=\/)/, "/ubl:CreditNote")
+                .replace(/\/cac:InvoiceLine(?=\[|\/|$)/g, "/cac:CreditNoteLine")
+                .replace("/cbc:InvoicedQuantity", "/cbc:CreditedQuantity")
+                .replace("/cbc:InvoiceTypeCode", "/cbc:CreditNoteTypeCode");
+        }
         const steps = ublSteps(parsed.steps, root);
         if (!steps)
             return { location: at(root, false), xpath };
@@ -67298,142 +69713,6 @@ const __ciiSteps = (xpath) => {
     const parsed = splitPath(xpath);
     return parsed ? ciiSteps(parsed.steps) : null;
 };
-
-;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/codelists/invoice-type.js
-/**
- * GENERATED FILE — do not edit by hand.
- *
- * Source:  ConnectingEurope/eInvoicing-EN16931
- *          ubl/schematron/codelist/EN16931-UBL-codes.sch
- * Ref:     validation-1.3.16
- * Lists:   BR-CL-01 (UNTDID 1001, invoice subset), BR-CL-01 (UNTDID 1001, credit-note subset)
- * Emitted: 2026-08-10 by scripts/build-codelists.mjs
- *
- * This is the same artefact the KoSIT validator evaluates, so a BR-CL finding
- * here and a BR-CL finding from KoSIT are drawn from one source of truth.
- * Regenerate with: node scripts/build-codelists.mjs
- */
-/**
- * UNTDID 1001 document type codes admissible on an EN 16931 *invoice* (BT-3).
- *
- * This is the invoice half of BR-CL-01. The credit-note half is
- * `CREDIT_NOTE_TYPE_CODES_CL`: in UBL a credit note is a separate
- * `CreditNote` document with its own `cbc:CreditNoteTypeCode`, so the two
- * lists are never interchangeable on one document.
- *
- * 50 codes.
- */
-const INVOICE_TYPE_CODES = Object.freeze([
-    "71", "80", "81", "82", "84", "102", "130", "202", "203", "204", "211",
-    "218", "219", "295", "325", "326", "331", "380", "382", "383", "384",
-    "385", "386", "387", "388", "389", "390", "393", "394", "395", "456",
-    "457", "471", "472", "473", "500", "501", "527", "553", "575", "623",
-    "633", "751", "780", "817", "870", "875", "876", "877", "935",
-]);
-/** Membership lookup for {@link INVOICE_TYPE_CODES}. */
-const INVOICE_TYPE_CODES_SET = new Set(INVOICE_TYPE_CODES);
-/**
- * UNTDID 1001 document type codes admissible on an EN 16931 *credit note*
- * (`cbc:CreditNoteTypeCode`). Present for completeness and for validating
- * existing documents; this build does not generate credit notes.
- *
- * 13 codes.
- */
-const CREDIT_NOTE_TYPE_CODES_CL = Object.freeze([
-    "81", "83", "261", "262", "296", "308", "381", "396", "420", "458", "502",
-    "503", "532",
-]);
-/** Membership lookup for {@link CREDIT_NOTE_TYPE_CODES_CL}. */
-const CREDIT_NOTE_TYPE_CODES_CL_SET = new Set(CREDIT_NOTE_TYPE_CODES_CL);
-
-;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/document-type.js
-/**
- * What kind of document BT-3 asks for.
- *
- * EN 16931 has one semantic model and two document types on top of it. Which
- * one you are looking at is decided by a single business term — BT-3, the
- * document type code from UNTDID 1001 — and the two syntaxes disagree about
- * what that means structurally:
- *
- *   - **UBL** splits the type code across two elements on two different root
- *     elements. `cbc:InvoiceTypeCode` lives on `ubl:Invoice`; a credit note is
- *     a separate `ubl:CreditNote` document, in its own namespace, carrying
- *     `cbc:CreditNoteTypeCode` and `cac:CreditNoteLine` /
- *     `cbc:CreditedQuantity`. Putting `381` on an `ubl:Invoice` is not a credit
- *     note — it is a document the EN 16931 schematron rejects under BR-CL-01,
- *     because the invoice half of UNTDID 1001 does not contain `381`.
- *   - **CII** has no such split. One root element, `rsm:CrossIndustryInvoice`,
- *     one type-code element, `ram:TypeCode`, and BR-CL-01 admits the *union* of
- *     the two code lists there (verified against
- *     `EN16931-CII-validation.xsl` @ validation-1.3.15, which tests membership
- *     of a single 62-code literal).
- *
- * So the caller sets one field and this module decides what that means. There
- * is no `documentType` discriminant in the input model on purpose: BT-3 already
- * *is* the discriminant, the regulation says so, and a second field would let a
- * caller state `{ documentType: "invoice", invoiceTypeCode: "381" }` — a
- * contradiction the model should not be able to express.
- *
- * Nothing here is a code list. `INVOICE_TYPE_CODES` and
- * `CREDIT_NOTE_TYPE_CODES_CL` in `codelists/invoice-type.ts` are generated from
- * the schematron and are what BR-CL-01 tests; this module only routes.
- */
-
-/** Default BT-3 document type code: 380 = commercial invoice (UNTDID 1001). */
-const DEFAULT_INVOICE_TYPE_CODE = "380";
-/**
- * BT-3 values that make the document a credit note rather than an invoice.
- *
- * Derived, not typed out: it is every code on the credit-note half of BR-CL-01
- * that is **not** also on the invoice half. That exclusion is the whole subtlety
- * of UNTDID 1001 in EN 16931 — the two lists overlap. `81` ("Credit note related
- * to goods or services") appears on *both*, so a document carrying it is
- * ambiguous, and this build resolves the ambiguity towards an invoice: `81` on
- * an `ubl:Invoice` passes BR-CL-01, so routing it to a `CreditNote` would change
- * the document a caller has been getting since 0.1.0 for no gain. State `381`
- * if you mean a credit note; that is what everyone else means by one.
- *
- * ⚠ **The meaning of this set changed in 0.5.0.** Until 0.4.0 it held six
- * hand-picked codes and was the set generation *refused*. It is now the set that
- * selects the credit-note binding, and it is derived from the code list rather
- * than curated, so it also covers `83`, `420`, `458`, `502`, `503` and `532` —
- * codes that used to produce an `ubl:Invoice` that BR-CL-01 rejected.
- */
-const CREDIT_NOTE_TYPE_CODES = new Set(CREDIT_NOTE_TYPE_CODES_CL.filter((code) => !INVOICE_TYPE_CODES_SET.has(code)));
-/** BT-3 as the document states it: trimmed, with the default applied. */
-const document_type_resolveTypeCode = (invoiceTypeCode) => (invoiceTypeCode ?? DEFAULT_INVOICE_TYPE_CODE).trim();
-/** Which document type a BT-3 code asks for. */
-const document_type_documentKindOf = (invoiceTypeCode) => CREDIT_NOTE_TYPE_CODES.has(document_type_resolveTypeCode(invoiceTypeCode))
-    ? "credit-note"
-    : "invoice";
-/**
- * True when this input describes a credit note.
- *
- * ```ts
- * isCreditNote({ invoiceTypeCode: "381" }); // true
- * isCreditNote({});                          // false — defaults to 380
- * ```
- *
- * Exported because a caller branching on the document type should not have to
- * re-derive the code list: `generateXRechnungUBL` emits a `ubl:CreditNote` for
- * exactly the inputs this returns `true` for.
- */
-const isCreditNote = (input) => document_type_documentKindOf(input?.invoiceTypeCode) === "credit-note";
-/**
- * "credit note" / "invoice", for a message that has to name the document it is
- * talking about. Findings read badly when they say "invoice" at a caller who
- * asked for a credit note, and every rule message in this package is meant to
- * be readable by someone who has never opened the standard.
- */
-const documentNoun = (input) => isCreditNote(input) ? "credit note" : "invoice";
-/**
- * Root element path prefix for a `TeachingError.xpath`, per document type.
- *
- * `/ubl:Invoice` and `/ubl:CreditNote` are different documents, and an XPath
- * that names the wrong root resolves to nothing in the file the reader is
- * looking at.
- */
-const xpathRoot = (input) => isCreditNote(input) ? "/ubl:CreditNote" : "/ubl:Invoice";
 
 ;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/cii-tax-point-code.js
 /**
@@ -67482,631 +69761,6 @@ function cii_tax_point_code_taxPointCodeToCii(code) {
     return MODEL_TO_CII[code.trim()] ?? code;
 }
 
-;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/xml-reader.js
-/**
- * Bookkeeping shared by the two document readers.
- *
- * `parse.ts` (UBL) and `parse-cii.ts` (CII) walk completely different element
- * vocabularies, but they owe the caller the same promise: **nothing is dropped
- * silently**. That promise is this class. It records which elements were read
- * into the model, which containers were walked into, and — at the end — reports
- * every element nobody claimed.
- *
- * It does no XML parsing of its own. Both readers get their tree from
- * `parseXml` in `xml-parse.ts`, which is the one hardened parser in this
- * package and the only place the security limits live.
- */
-
-/**
- * The lexical space of `xs:decimal`, as XML Schema Part 2 writes it:
- * `(\+|-)?([0-9]+(\.[0-9]*)?|\.[0-9]+)`.
- *
- * `12.` and `.5` really are valid — the fractional part may be empty on either
- * side of the dot, though only one side at a time — so they are accepted here
- * and turned into 12 and 0.5. An exponent is not; nor is a hex or binary
- * prefix, a leading `0o`, `Infinity`, `NaN`, a thousands separator, or a space
- * anywhere inside the value.
- */
-const XS_DECIMAL = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/;
-/**
- * Text from a document → a number, but only for text `xs:decimal` accepts.
- *
- * WHY NOT `Number()`. Every monetary amount, quantity, percentage and factor in
- * both EN 16931 syntaxes is typed `xs:decimal` in the XSD, and JavaScript's
- * `Number()` reads a strictly larger set of strings than that type does:
- * `Number("1e2")` is 100, `Number("0x1F")` is 31, `Number("0b101")` is 5,
- * `Number("Infinity")` is infinite, and `Number("")` is 0. None of those five
- * documents survives XML Schema validation — KoSIT rejects each of them as
- * `cvc-datatype-valid.1.2.1`, before a single schematron rule is evaluated —
- * so reading the value anyway produced the worst answer a validator can give:
- * clean arithmetic, `valid: true`, on a file the authority refuses. A value
- * this function turns down is left out of the model and reported, which lands
- * the document on the same side of the verdict as the official tool.
- *
- * A lexically valid decimal too large for a double (309 digits and up) is also
- * turned down. It is a real `xs:decimal` and XML Schema is happy with it, but
- * this library's arithmetic is IEEE-754 and `Infinity` would poison every total
- * it touches; refusing it is the honest failure, and `decimalRejectionReason`
- * says which of the two things went wrong.
- */
-function parseXsDecimal(raw) {
-    if (!XS_DECIMAL.test(raw))
-        return undefined;
-    const value = Number(raw);
-    return Number.isFinite(value) ? value : undefined;
-}
-/**
- * How many digits an xs:decimal lexical form carries after the decimal point.
- *
- * ⚠ TRAILING ZEROS COUNT, and that is not an oversight. The BR-DEC rules test
- * `string-length(substring-after(., '.')) <= 2` on the serialised text, so
- * `1500.000000` is six decimals to the regulator even though it is numerically
- * identical to `1500`. Counting the "significant" decimals instead would make
- * the rule unable to fire on the one document shape it exists to catch — a
- * ledger that serialises everything at six places — which is exactly the
- * silent-accept our own benchmark corpus probes with
- * `adv-huge-decimal-precision.xml`.
- *
- * The value is expected to already be in the xs:decimal lexical space (no
- * exponent, one dot at most); a sign is skipped and anything else is measured
- * as written.
- */
-function countLexicalDecimals(lexical) {
-    const text = lexical.trim().replace(/^[+-]/, "");
-    const dot = text.indexOf(".");
-    return dot === -1 ? 0 : text.length - dot - 1;
-}
-/**
- * Why `parseXsDecimal` turned this text down, in words for the person who wrote
- * the document.
- *
- * Three different mistakes, and the middle one is the reason this exists rather
- * than a single sentence: `1e2` and `0x1F` are numbers to JavaScript and not to
- * XML Schema, so "is not a number" would read as wrong to anyone who pasted the
- * value into a console. It is not that the text means nothing — it is that it
- * means nothing *here*, and the reader has to say which.
- *
- * It stops at the diagnosis and never says what was done about it. What was
- * done differs by call site — a total is left out, a quantity falls back to 0 —
- * so each one appends its own sentence, and none of them ends up claiming both.
- */
-function decimalRejectionReason(raw) {
-    const seen = JSON.stringify(raw.slice(0, 40));
-    if (XS_DECIMAL.test(raw)) {
-        return (`${seen} is a valid xs:decimal, but it has more digits than a 64-bit ` +
-            `floating-point number can hold, so it would arrive as Infinity and poison every ` +
-            `total computed from it.`);
-    }
-    if (Number.isFinite(Number(raw))) {
-        return (`${seen} is not a valid xs:decimal. JavaScript would read it as ` +
-            `${String(Number(raw))}, but XML Schema would not: an xs:decimal is an optional ` +
-            `sign, digits, and at most one dot — no exponent, no 0x or 0b prefix, no ` +
-            `Infinity. The official validator rejects this document at the XML Schema step ` +
-            `as cvc-datatype-valid.1.2.1, so reading the value anyway would report clean ` +
-            `arithmetic on a file the authority refuses.`);
-    }
-    return `${seen} is not a number.`;
-}
-/** The sentence every value-reading site appends when it turns a value down. */
-const VALUE_LEFT_OUT = "The value was left out of the invoice rather than guessed at.";
-class TreeReader {
-    unmapped = [];
-    consumed = new WeakSet();
-    visited = new WeakSet();
-    /** Mark a container as walked into; its leftover children get reported. */
-    enter(el) {
-        if (el)
-            this.visited.add(el);
-        return el;
-    }
-    /** Mark an element as read into the model. */
-    use(el) {
-        this.consumed.add(el);
-        return el;
-    }
-    /** Record an element as not carried over, and stop it being reported twice. */
-    note(el, kind, reason) {
-        this.consumed.add(el);
-        this.unmapped.push({
-            path: el.path,
-            name: el.qname,
-            namespace: el.namespace,
-            kind,
-            reason,
-            ...(el.children.length === 0 && el.text !== ""
-                ? { text: el.text.slice(0, 200) }
-                : {}),
-        });
-    }
-    /**
-     * A leaf that turns out to hold child elements.
-     *
-     * `el.text` is `""` for any element with children — `parseXml` refuses mixed
-     * content and leaves a container's text empty — so reading such an element as
-     * a value yields an empty string *and* loses everything inside it. Marking it
-     * consumed used to stop `sweep` from ever mentioning the content:
-     * `<ram:ID><x:real>2026-000142</x:real></ram:ID>` produced
-     * `invoiceNumber === ""` with `x:real` reported nowhere, which is precisely
-     * the "nothing is dropped silently" promise this class exists to keep.
-     *
-     * It is now reported twice over: once for the container, saying the value
-     * came back empty, and once per child through the ordinary sweep.
-     */
-    noteContainerReadAsLeaf(el) {
-        this.visited.add(el);
-        this.unmapped.push({
-            path: el.path,
-            name: el.qname,
-            namespace: el.namespace,
-            kind: "unknown",
-            reason: `<${el.qname}> was read as a text value, but it contains ${el.children.length} ` +
-                `child element(s). An element with children has no text of its own, so the ` +
-                `value read from it is empty. Neither EN 16931 syntax nests elements here; the ` +
-                `content below is listed separately.`,
-        });
-    }
-    /** First matching child element, marked as read — for attribute access. */
-    leafEl(parent, namespace, local) {
-        this.visited.add(parent);
-        const el = firstChild(parent, namespace, local);
-        if (el) {
-            this.consumed.add(el);
-            if (el.children.length > 0)
-                this.noteContainerReadAsLeaf(el);
-        }
-        return el;
-    }
-    /** Text of the first matching child, marked as read. Verbatim. */
-    leaf(parent, namespace, local) {
-        return this.leafEl(parent, namespace, local)?.text;
-    }
-    /** Every matching child, each marked as read. */
-    leafAll(parent, namespace, local) {
-        this.visited.add(parent);
-        const found = childrenNamed(parent, namespace, local);
-        for (const el of found) {
-            this.consumed.add(el);
-            if (el.children.length > 0)
-                this.noteContainerReadAsLeaf(el);
-        }
-        return found;
-    }
-    /** First matching child, marked as walked into rather than read. */
-    group(parent, namespace, local) {
-        this.visited.add(parent);
-        const el = firstChild(parent, namespace, local);
-        if (el)
-            this.visited.add(el);
-        return el;
-    }
-    /** Every matching child, each marked as walked into. */
-    groupAll(parent, namespace, local) {
-        this.visited.add(parent);
-        const found = childrenNamed(parent, namespace, local);
-        for (const el of found)
-            this.visited.add(el);
-        return found;
-    }
-    /** A number, or `undefined` — an unreadable one is reported, never guessed. */
-    number(parent, namespace, local) {
-        return this.numberAt(parent, namespace, local)?.value;
-    }
-    /**
-     * The same read, with the document's own lexical form kept beside the value.
-     *
-     * The BR-DEC family is written against the *serialised* decimal —
-     * `string-length(substring-after(., '.')) <= 2` — and a number cannot answer
-     * that question. `1500.000000` and `1500` parse to the identical double, so
-     * every caller that went through {@link number} lost the only evidence the
-     * rule cares about, and a line net amount written with six decimal places
-     * validated clean here while the CEN schematron rejected it under BR-DEC-23.
-     * Callers that map an element to a business term with a BR-DEC rule use this
-     * and record {@link countLexicalDecimals} of `lexical`.
-     */
-    numberAt(parent, namespace, local) {
-        const el = this.leafEl(parent, namespace, local);
-        if (!el)
-            return undefined;
-        const raw = el.text.trim();
-        if (raw === "")
-            return undefined;
-        // Trimmed, then measured against the xs:decimal lexical space rather than
-        // handed to Number(). XML whitespace around a value is collapsed away by
-        // the schema processor too, so the trim is faithful; everything inside the
-        // value is not, and `1e2` or `0x1F` reaching the model was a silent
-        // false-valid path. See `parseXsDecimal`.
-        const value = parseXsDecimal(raw);
-        if (value === undefined) {
-            this.note(el, "unknown", `${decimalRejectionReason(raw)} ${VALUE_LEFT_OUT}`);
-            return undefined;
-        }
-        return { value, lexical: raw, xpath: el.path };
-    }
-    /** Walk the tree and report every element nobody claimed. */
-    sweep(root) {
-        const walk = (el) => {
-            if (!this.visited.has(el))
-                return;
-            for (const child of el.children) {
-                // `visited` is checked BEFORE `consumed`, so an element that is both —
-                // a leaf read for its text that turned out to have children — still
-                // gets walked into. The other order hid that content completely.
-                if (this.visited.has(child)) {
-                    walk(child);
-                    continue;
-                }
-                if (this.consumed.has(child))
-                    continue;
-                this.unmapped.push({
-                    path: child.path,
-                    name: child.qname,
-                    namespace: child.namespace,
-                    kind: "unknown",
-                    reason: "This parser has no field for this element, so neither it nor anything " +
-                        "inside it reached the invoice object.",
-                    ...(child.children.length === 0 && child.text !== ""
-                        ? { text: child.text.slice(0, 200) }
-                        : {}),
-                });
-            }
-        };
-        walk(root);
-    }
-}
-/** Drop a key rather than setting it to undefined, so objects stay comparable. */
-function set(target, key, value) {
-    if (value !== undefined)
-        target[key] = value;
-}
-
-;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/declared-totals.js
-/**
- * The document totals as the *document* states them, and what to do when one of
- * them is not there.
- *
- * WHY THIS MODULE EXISTS. Both parsers used to read the monetary total block
- * with a line of the form `set(declared, "payableAmount", r.num(block, …))`,
- * and `set` skips `undefined`. That is exactly right for a value the model
- * derives and wrong for a value the document is *required* to state: an element
- * that was absent, empty, or written `12,34` produced no declared total, and a
- * rule cannot fire on a field that is not there. The document validated
- * `valid: true` with zero findings while KoSIT rejected the same file — under
- * `BR-12` for an absent BT-106, and under `cvc-datatype-valid.1.2.1` for
- * anything the XML Schema cannot read as a decimal (see the matrix in
- * `scripts/kosit-check.md`).
- *
- * So the readers now record the *absence* as a fact. `DeclaredTotals.defects`
- * carries one entry per total that did not arrive as a number, with which term
- * it was, why it did not arrive, and the exact text if there was any — and two
- * rules read that array: `BR-12`/`BR-13`/`BR-14`/`BR-15` in `rules-core.ts` for
- * the four mandatory terms, and `ATW-DECLARED-TOTAL-NOT-A-NUMBER` in
- * `rules-decimals.ts` for text no reader can turn into a number.
- *
- * WHAT COUNTS AS UNREADABLE WIDENED IN 0.7.2, and it widened towards the
- * validator rather than away from it. `12,34` was never the only text XML
- * Schema turns down: `1e2`, `0x1F`, `0b101` and `Infinity` are all rejected as
- * `cvc-datatype-valid.1.2.1` too, and all four are perfectly good numbers to
- * JavaScript's `Number()`. So they used to pass straight into the model and the
- * arithmetic validated clean on a document KoSIT refuses. Every total is now
- * measured against the `xs:decimal` lexical space itself — see `parseXsDecimal`
- * in `xml-reader.ts` — and anything outside it lands in the `"unreadable"`
- * state with the rest.
- *
- * NOTHING HERE CHANGES THE JSON PATH. A caller building an `InvoiceInput` by
- * hand never produces a defect — omitting `declaredTotals.payableAmount` means
- * "compute it for me", which is the whole point of the model, and the library
- * still does. Only a reader that has seen a document knows the difference
- * between "I did not supply this" and "the document does not contain it", and
- * only a reader writes this array.
- *
- * Term table and mandatory/optional split from EN 16931 and the two syntax
- * bindings; rule texts from `ubl/schematron/abstract/EN16931-model.sch`,
- * ConnectingEurope/eInvoicing-EN16931 @ validation-1.3.16.
- */
-
-/**
- * The six totals both monetary total blocks carry, in UBL document order.
- *
- * BT-110 and BT-111 are NOT here, and that is a placement decision rather than
- * an omission: in UBL the VAT total lives in `cac:TaxTotal`, a different block
- * entirely, and in CII the same element has to be told apart from BT-111 by
- * position and `@currencyID` before anyone knows which term it is. Neither fits
- * the "walk one block, one local name per term" loop that reads these six. They
- * are in `TAX_TOTAL_TERMS` below, read by the two parsers at the place where the
- * ambiguity is resolved, and reported by exactly the same rules.
- *
- * BT-113 (prepaid) and BT-114 (rounding) live in the same block and are NOT
- * here either: they land on `invoice.paidAmount` / `invoice.roundingAmount`, are
- * optional in both syntaxes, and an unreadable one is still only reported as an
- * `unmapped` note. That is a narrower version of the same gap and it is named
- * in the CHANGELOG rather than quietly widened here.
- */
-const DECLARED_TOTAL_TERMS = [
-    {
-        key: "lineExtensionAmount",
-        field: "BT-106",
-        label: "Sum of Invoice line net amounts",
-        presenceRule: "BR-12",
-        ubl: "LineExtensionAmount",
-        cii: "LineTotalAmount",
-        why: "It is the anchor the rest of the totals are derived from: BT-109 starts here, and BR-CO-10 checks it against the lines.",
-    },
-    {
-        key: "taxExclusiveAmount",
-        field: "BT-109",
-        label: "Invoice total amount without VAT",
-        presenceRule: "BR-13",
-        ubl: "TaxExclusiveAmount",
-        cii: "TaxBasisTotalAmount",
-        why: "It is the figure the buyer books as expenditure, separately from the VAT they may reclaim.",
-    },
-    {
-        key: "taxInclusiveAmount",
-        field: "BT-112",
-        label: "Invoice total amount with VAT",
-        presenceRule: "BR-14",
-        ubl: "TaxInclusiveAmount",
-        cii: "GrandTotalAmount",
-        why: "It is the gross value of the supply, and BR-CO-15 ties it to BT-109 + BT-110.",
-    },
-    {
-        key: "allowanceTotalAmount",
-        field: "BT-107",
-        label: "Sum of allowances on document level",
-        ubl: "AllowanceTotalAmount",
-        cii: "AllowanceTotalAmount",
-        why: "It is optional: a document with no document-level allowance states no allowance total.",
-    },
-    {
-        key: "chargeTotalAmount",
-        field: "BT-108",
-        label: "Sum of charges on document level",
-        ubl: "ChargeTotalAmount",
-        cii: "ChargeTotalAmount",
-        why: "It is optional: a document with no document-level charge states no charge total.",
-    },
-    {
-        key: "payableAmount",
-        field: "BT-115",
-        label: "Amount due for payment",
-        presenceRule: "BR-15",
-        ubl: "PayableAmount",
-        cii: "DuePayableAmount",
-        why: "It is the only figure on the document that says what to actually pay — it differs from BT-112 whenever a prepayment (BT-113) or a rounding amount (BT-114) applies.",
-    },
-];
-/**
- * The two VAT totals, which live outside the monetary total block.
- *
- * WHY THEY ARE HERE AT ALL. Until 0.7.2 the VAT total was read with a bare
- * `Number()` and a silent failure on both sides: UBL had
- * `if (Number.isFinite(value)) declared.taxAmount = value;` with no else, and
- * CII had `if (!Number.isFinite(value)) continue;`. The element was already
- * consumed by then, so the unmapped sweep never mentioned it either. A
- * `<cbc:TaxAmount>12,34</cbc:TaxAmount>` therefore left `declared.taxAmount`
- * undefined, BR-CO-14 has nothing to compare when BT-110 is not a number, and
- * the document came back `valid: true` with zero findings — while KoSIT
- * rejected the same file at the XML Schema step, `cvc-datatype-valid.1.2.1`.
- * That is exactly the defect class closed for BT-106/109/112/115 in 0.6.0, in
- * the one place it was left open.
- *
- * NEITHER CARRIES A PRESENCE RULE, and neither should. EN 16931 has no BR-*
- * presence rule for BT-110 — BR-12..15 cover the four totals of BG-22 and stop
- * there — and BT-111 is conditional on BT-6 being stated at all. So an absent
- * VAT total records no defect here, the same way BT-107 and BT-108 record none:
- * this module reports what the document states unreadably, and does not invent
- * a rule id for what it does not state. (An absent BT-110 is a real gap of its
- * own — nothing then runs BR-CO-14 — but closing it needs a rule, not a reader,
- * and inventing one silently under cover of a parser fix would be worse than
- * leaving it named.)
- */
-const TAX_TOTAL_TERMS = [
-    {
-        key: "taxAmount",
-        field: "BT-110",
-        label: "Invoice total VAT amount",
-        ubl: "TaxAmount",
-        cii: "TaxTotalAmount",
-        why: "It is the figure the buyer reclaims and the seller remits, and BR-CO-14 ties it to the sum of the VAT breakdown groups.",
-    },
-    {
-        key: "taxAmountInAccountingCurrency",
-        field: "BT-111",
-        label: "Invoice total VAT amount in accounting currency",
-        ubl: "TaxAmount",
-        cii: "TaxTotalAmount",
-        why: "It restates BT-110 in the VAT accounting currency (BT-6), which is the currency the tax authority is actually paid in.",
-    },
-];
-/** The term for a declared total, by model key. */
-function declaredTotalTerm(key) {
-    return (DECLARED_TOTAL_TERMS.find((t) => t.key === key) ??
-        TAX_TOTAL_TERMS.find((t) => t.key === key));
-}
-/** BT-110, for the two parsers. Looked up rather than indexed, so a reorder is harmless. */
-const TAX_AMOUNT_TERM = TAX_TOTAL_TERMS.find((t) => t.key === "taxAmount");
-/** BT-111, the same amount restated in the VAT accounting currency. */
-const TAX_AMOUNT_ACCOUNTING_TERM = TAX_TOTAL_TERMS.find((t) => t.key === "taxAmountInAccountingCurrency");
-/** The longest text a defect will carry into a message. */
-const MAX_DEFECT_TEXT = 200;
-/** The three states a defect may be in. Anything else is not one of ours. */
-const DEFECT_STATES = new Set([
-    "absent",
-    "empty",
-    "unreadable",
-]);
-/**
- * The defects a rule may act on, from an `InvoiceInput` that may be anything.
- *
- * WHY THIS IS DEFENSIVE AND NOT TRUSTING. `declaredTotals.defects` is written
- * by the two readers and documented as theirs, but `InvoiceInput` is a public
- * type and the JSON surfaces — `POST /v1/validate` with a JSON body, the MCP
- * `validate_invoice` tool — will hand `validateInput` whatever the caller
- * posted. Reading `defect.state` off a `null`, iterating a `defects` that is an
- * object with a `length`, or calling `.split()` on an absent `xpath` all threw a
- * `TypeError` out of `validateInput`, which is a 500 on a validation endpoint —
- * and this library's standing policy, written on `ATW-DECLARED-TOTAL-NOT-FINITE`
- * two rules down, is that bad input produces a finding rather than an
- * exception. A crash is the one answer a validator must never give.
- *
- * MALFORMED ENTRIES ARE IGNORED RATHER THAN REPORTED, and that is a decision
- * worth stating. The alternative was a finding of its own, which would follow
- * the NOT-FINITE precedent — but `NaN` in `payableAmount` is a plausible
- * accident of real arithmetic upstream, while a `defects` array with a `null` in
- * it is not something any pipeline produces: the field is parser-written, and
- * only a caller hand-building the model can get it wrong. The deciding argument
- * is consistency inside one field: an unrecognised `state` has to be ignored
- * (there is nothing true to say about `"banana"`), so a missing `key` and a
- * `null` entry are ignored too. One rule for the whole field, no rule id for a
- * mistake no invoice can make.
- *
- * What is checked, in order: the array itself, each entry being a plain object,
- * the state being one of the three, and the key naming a term this build knows.
- * `field` is deliberately NOT trusted — the term's own `field` is used, so a
- * hand-written `{ key: "payableAmount", field: "BT-999" }` cannot put a wrong
- * business term into a message. Duplicates are dropped, first entry wins: a
- * term is in exactly one state, the readers write each one once, and two
- * findings for one figure would read as the engine contradicting itself.
- */
-function usableDefects(declared) {
-    const raw = declared?.defects;
-    if (!Array.isArray(raw))
-        return [];
-    const out = [];
-    const seen = new Set();
-    for (const entry of raw) {
-        if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
-            continue;
-        }
-        const defect = entry;
-        if (typeof defect.state !== "string" ||
-            !DEFECT_STATES.has(defect.state)) {
-            continue;
-        }
-        if (typeof defect.key !== "string")
-            continue;
-        const term = declaredTotalTerm(defect.key);
-        if (!term || seen.has(term.key))
-            continue;
-        seen.add(term.key);
-        const xpath = typeof defect.xpath === "string" ? defect.xpath : "";
-        const text = typeof defect.text === "string" ? defect.text.slice(0, MAX_DEFECT_TEXT) : "";
-        out.push({
-            defect: {
-                key: term.key,
-                field: term.field,
-                state: defect.state,
-                ...(text !== "" ? { text } : {}),
-                xpath,
-            },
-            term,
-            text,
-            element: xpath.split("/").pop() || term.ubl,
-        });
-    }
-    return out;
-}
-/**
- * Read one declared total out of a monetary total block, recording what went
- * wrong when it does not come back as a number.
- *
- * The three failures are kept apart because they are three different mistakes,
- * and the official validator treats them as two different *steps*: an absent
- * element reaches the schematron and fails a BR-* presence rule, while an empty
- * or unreadable one fails XML Schema validation first and never gets that far.
- *
- * The element is also noted as `unmapped` on the empty and unreadable paths, so
- * the reader's older promise — nothing is dropped silently — is kept for the
- * value as well as for the finding. `TreeReader.number` already did that for
- * unreadable text and not for empty text; this closes that half too.
- */
-function readDeclaredTotal(r, block, term, local, xpath, declared, defects, namespace, overPrecise) {
-    const el = block ? r.leafEl(block, namespace, local) : undefined;
-    if (!el) {
-        // An optional term that is not there is not a defect — it is a document
-        // that has nothing to declare.
-        if (term.presenceRule) {
-            defects.push({ key: term.key, field: term.field, state: "absent", xpath });
-        }
-        return;
-    }
-    const value = readDeclaredTotalValue(r, el, term, xpath, defects, overPrecise);
-    if (value !== undefined)
-        declared[term.key] = value;
-}
-/**
- * Record an amount whose serialised form carries more than two decimals.
- *
- * One place, so the readers cannot disagree about what counts. Nothing is
- * recorded for two decimals or fewer: the array is a list of violations, not a
- * census of every amount in the document.
- */
-function noteLexicalPrecision(into, field, lexical, xpath, where = {}) {
-    if (!into)
-        return;
-    const decimals = countLexicalDecimals(lexical);
-    if (decimals <= 2)
-        return;
-    into.push({
-        field,
-        decimals,
-        text: lexical.slice(0, 40),
-        xpath,
-        ...(where.line !== undefined ? { line: where.line } : {}),
-        ...(where.group !== undefined ? { group: where.group } : {}),
-    });
-}
-/**
- * The same reading, on an element the caller has already found.
- *
- * The VAT totals need this shape. BT-110 and BT-111 are the same element name
- * twice over — `cbc:TaxAmount` under two `cac:TaxTotal`s, `ram:TaxTotalAmount`
- * twice inside one summation — and which is which is decided by position and
- * `@currencyID`, which the parser has to look at before it knows what term it
- * is holding. Asking `readDeclaredTotal` to find the element by name would find
- * the wrong one, and calling `leafEl` a second time on an element already read
- * would file its unmapped note twice. So the caller resolves the ambiguity,
- * and this function does everything after it: the same empty and unreadable
- * states, the same defect entries, the same unmapped notes.
- *
- * Returns the value on success and `undefined` on either failure, rather than
- * assigning: BT-111 lands on `InvoiceInput`, not on `DeclaredTotals`, so there
- * is no one field to assign to.
- */
-function readDeclaredTotalValue(r, el, term, xpath, defects, overPrecise) {
-    const raw = el.text.trim();
-    if (raw === "") {
-        r.note(el, "unknown", `<${el.qname}> is empty, so the ${term.label} (${term.field}) was left out of ` +
-            `the invoice rather than read as zero. An empty element is not a zero: XML ` +
-            `Schema rejects it as a value of type xs:decimal.`);
-        defects.push({ key: term.key, field: term.field, state: "empty", xpath });
-        return undefined;
-    }
-    // `parseXsDecimal`, not `Number()`: the KoSIT error quoted at the top of this
-    // file is only the commonest half of the gap. `12,34` fails both readers, but
-    // `1e2` and `0x1F` are numbers to JavaScript and not to XML Schema, so they
-    // used to sail into the model and validate clean on a document rejected as
-    // cvc-datatype-valid.1.2.1 — the same false-valid, arrived at from the other
-    // direction.
-    const value = parseXsDecimal(raw);
-    if (value === undefined) {
-        r.note(el, "unknown", `${decimalRejectionReason(raw)} ${VALUE_LEFT_OUT}`);
-        defects.push({
-            key: term.key,
-            field: term.field,
-            state: "unreadable",
-            text: raw.slice(0, 200),
-            xpath,
-        });
-        return undefined;
-    }
-    // Readable, and possibly written at a precision no BR-DEC rule allows. The
-    // value is kept either way — an over-precise total is still the total the
-    // document states, and BR-CO-13 and friends have to compare it.
-    noteLexicalPrecision(overPrecise, term.field, raw, xpath);
-    return value;
-}
-
 ;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/parse-cii.js
 /**
  * UN/CEFACT `CrossIndustryInvoice` (CII, D16B) XML → the `InvoiceInput` model.
@@ -68144,6 +69798,7 @@ const INVOICED_OBJECT_CODE = "130";
 /** The customization identifiers (BT-24) this parser recognises, per profile. */
 const PROFILE_BY_CUSTOMIZATION_ID = {
     "urn:cen.eu:en16931:2017#compliant#urn:xeinkauf.de:kosit:xrechnung_3.0": "xrechnung-cii",
+    "urn:cen.eu:en16931:2017#compliant#urn:fdc:peppol.eu:2017:poacc:billing:3.0": "peppol-bis-3",
     "urn:cen.eu:en16931:2017": "en16931",
 };
 /** Thrown when the document is not a UN/CEFACT `CrossIndustryInvoice`. */
@@ -68232,7 +69887,7 @@ function readAddress(r, el) {
     const address = {
         city: r.ram(el, "CityName") ?? "",
         postalCode: r.ram(el, "PostcodeCode") ?? "",
-        countryCode: r.ram(el, "CountryID") ?? "",
+        countryCode: trimXmlSpace(r.ram(el, "CountryID") ?? ""),
     };
     set(address, "line1", r.ram(el, "LineOne"));
     set(address, "line2", r.ram(el, "LineTwo"));
@@ -68925,8 +70580,7 @@ function parseCiiTree(root) {
             invoice.charges = charges;
         summation = r.grp(settlement, "SpecifiedTradeSettlementHeaderMonetarySummation");
         if (summation) {
-            set(invoice, "paidAmount", r.num(summation, "TotalPrepaidAmount"));
-            set(invoice, "roundingAmount", r.num(summation, "RoundingAmount"));
+            readSettlementAmounts(r, summation, "cii", RAM, invoice, defects, overPrecise);
             // BT-110 and BT-111 are one element twice over, told apart only by
             // @currencyID. The VAT accounting currency is BT-6.
             //
@@ -68975,7 +70629,10 @@ function parseCiiTree(root) {
                 // not BT-110 would put a wrong business term in the finding.
                 if (!inAccountingCurrency && declared.taxAmount !== undefined)
                     continue;
-                const value = readDeclaredTotalValue(r, amount, inAccountingCurrency ? TAX_AMOUNT_ACCOUNTING_TERM : TAX_AMOUNT_TERM, amount.path, defects, overPrecise);
+                const value = readDeclaredTotalValue(r, amount, inAccountingCurrency ? TAX_AMOUNT_ACCOUNTING_TERM : TAX_AMOUNT_TERM, amount.path, defects, 
+                // CII BR-DEC-13/15 compare decimal values. Trailing zeroes
+                // and surrounding XML space do not change the number of cents.
+                /\.\d{0,2}0*[ \t\r\n]*$/.test(amount.text) ? undefined : overPrecise);
                 if (value === undefined)
                     continue;
                 if (inAccountingCurrency) {
@@ -69393,10 +71050,12 @@ function parse_readParty(r, el) {
         const companyId = r.cbc(taxScheme, "CompanyID");
         const scheme = r.cac(taxScheme, "TaxScheme");
         const schemeId = scheme ? r.cbc(scheme, "ID") : undefined;
-        if (schemeId === "VAT") {
+        // The UBL VAT binding compares normalize-space(upper-case(ID)).
+        const normalized = schemeId?.replace(/[ \t\n\r]+/g, " ").replace(/^ | $/g, "").toUpperCase();
+        if (normalized === "VAT") {
             set(party, "vatId", companyId);
         }
-        else if (schemeId === "FC") {
+        else if (normalized === "FC") {
             set(party, "taxRegistrationId", companyId);
         }
         else {
@@ -69427,10 +71086,16 @@ function parse_readParty(r, el) {
     }
     return result;
 }
-function parse_readPeriod(r, el) {
+function parse_readPeriod(r, el, profile) {
     const period = {};
-    set(period, "startDate", r.cbc(el, "StartDate"));
-    set(period, "endDate", r.cbc(el, "EndDate"));
+    // xs:date collapses XML whitespace. Peppol F001 also counts the raw
+    // characters, so retain its lexical form for the length check.
+    const date = (name) => {
+        const raw = r.cbc(el, name);
+        return raw === undefined || profile === "peppol-bis-3" ? raw : trimXmlSpace(raw);
+    };
+    set(period, "startDate", date("StartDate"));
+    set(period, "endDate", date("EndDate"));
     set(period, "descriptionCode", r.cbc(el, "DescriptionCode"));
     return period;
 }
@@ -69476,7 +71141,7 @@ function readLineAllowanceCharge(r, el) {
 function parse_isCharge(r, el) {
     return (r.cbc(el, "ChargeIndicator") ?? "").trim().toLowerCase() === "true";
 }
-function parse_readLine(r, el, quantityElement) {
+function parse_readLine(r, el, quantityElement, profile) {
     // BT-129 is cbc:InvoicedQuantity on an invoice line and cbc:CreditedQuantity
     // on a credit-note line. Reading the wrong one would leave the quantity at 0
     // and the unit code (BT-130) empty, and the caller would then be told the line
@@ -69520,7 +71185,7 @@ function parse_readLine(r, el, quantityElement) {
     set(line, "buyerAccountingReference", r.cbc(el, "AccountingCost"));
     const period = r.cac(el, "InvoicePeriod");
     if (period)
-        line.period = parse_readPeriod(r, period);
+        line.period = parse_readPeriod(r, period, profile);
     const orderLine = r.cac(el, "OrderLineReference");
     if (orderLine)
         set(line, "orderLineReference", r.cbc(orderLine, "LineID"));
@@ -69745,7 +71410,7 @@ function parseUblTree(root) {
     }
     const period = r.cac(root, "InvoicePeriod");
     if (period)
-        invoice.invoicingPeriod = parse_readPeriod(r, period);
+        invoice.invoicingPeriod = parse_readPeriod(r, period, profile);
     const orderReference = r.cac(root, "OrderReference");
     if (orderReference) {
         set(invoice, "orderReference", r.cbc(orderReference, "ID"));
@@ -69990,13 +71655,15 @@ function parseUblTree(root) {
     const exemptionReasonCodes = {};
     const taxCurrencyCode = invoice.vatAccountingCurrency;
     let taxTotalIndex = 0;
-    const invoiceCurrency = invoice.currency?.trim().toUpperCase();
+    // BR-CO-15 compares the original strings. Normalising either side here
+    // would let an amount in "eur" stand in for a declared "EUR" total.
+    const invoiceCurrency = r.cbc(root, "DocumentCurrencyCode");
     let inInvoiceCurrency = 0;
     for (const taxTotal of r.cacAll(root, "TaxTotal")) {
         const amountEl = r.cbcEl(taxTotal, "TaxAmount");
         const subtotals = r.cacAll(taxTotal, "TaxSubtotal");
         const currencyId = amountEl ? attr(amountEl, "currencyID") : undefined;
-        if (invoiceCurrency && currencyId?.trim().toUpperCase() === invoiceCurrency)
+        if (invoiceCurrency && currencyId === invoiceCurrency)
             inInvoiceCurrency += 1;
         const isFirstTaxTotal = taxTotalIndex === 0;
         taxTotalIndex += 1;
@@ -70101,8 +71768,7 @@ function parseUblTree(root) {
         readDeclaredTotal(r, monetaryTotal, term, term.ubl, `${root.path}/cac:LegalMonetaryTotal/cbc:${term.ubl}`, declared, defects, CBC, overPrecise);
     }
     if (monetaryTotal) {
-        set(invoice, "paidAmount", r.num(monetaryTotal, "PrepaidAmount"));
-        set(invoice, "roundingAmount", r.num(monetaryTotal, "PayableRoundingAmount"));
+        readSettlementAmounts(r, monetaryTotal, "ubl", CBC, invoice, defects, overPrecise);
     }
     if (defects.length > 0)
         declared.defects = defects;
@@ -70110,7 +71776,7 @@ function parseUblTree(root) {
         invoice.declaredTotals = declared;
     const readLines = r
         .cacAll(root, creditNote ? "CreditNoteLine" : "InvoiceLine")
-        .map((line) => parse_readLine(r, line, creditNote ? "CreditedQuantity" : "InvoicedQuantity"));
+        .map((line) => parse_readLine(r, line, creditNote ? "CreditedQuantity" : "InvoicedQuantity", profile));
     invoice.lines = readLines.map((read) => read.line);
     if (readLines.some((read) => read.declaredNetAmount !== undefined)) {
         declared.lineNetAmounts = readLines.map((read) => read.declaredNetAmount);
@@ -70186,603 +71852,408 @@ function parse_profileFor(customizationId, r, root) {
     return guess;
 }
 
-;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/date-feedback.js
-const DATE_HELP = "https://github.com/attestwire/en16931#date-errors-in-forms";
-const months = "January February March April May June July August September October November December".split(" ");
-function label(path) {
-    switch (path) {
-        case "issueDate": return "invoice issue date";
-        case "dueDate": return "payment due date";
-        case "taxPointDate": return "VAT tax point date";
-        case "deliveryDate": return "delivery date";
-        case "invoicingPeriod.startDate": return "start date of the billing period";
-        case "invoicingPeriod.endDate": return "end date of the billing period";
-    }
-    // The user sees one-based positions. The input path retains the array index.
-    const position = Number(path.slice(path.indexOf("[") + 1, path.indexOf("]"))) + 1;
-    if (path.startsWith("precedingInvoices"))
-        return `issue date on previous invoice ${position}`;
-    return `period ${path.endsWith("startDate") ? "start" : "end"} date on line ${position}`;
-}
-function explain(path, value, cii) {
-    const name = label(path);
-    const match = typeof value === "string" && /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
-    if (!match)
-        return cii
-            ? `Enter the ${name} as YYYYMMDD, for example 20260731.`
-            : `Enter the ${name} as YYYY-MM-DD, for example 2026-07-31.`;
-    const year = Number(match[1]), month = Number(match[2]), day = Number(match[3]);
-    if (year < 100)
-        return `Check the year in the ${name}. Attestwire supports years 0100 to 9999.`;
-    if (month < 1 || month > 12)
-        return `Enter a month from 01 to 12 for the ${name}.`;
-    const last = new Date(Date.UTC(year, month, 0)).getUTCDate();
-    if (day < 1)
-        return `Enter a day from 01 to ${last} for the ${name}.`;
-    return `${months[month - 1]} ${match[1]} has only ${last} days. Check the ${name} and enter it again.`;
-}
-/** File diagnostics use the source syntax and XPath instead of an invoice object path. */
-function dateFeedback(inputPath, value, document) {
-    const shortMessage = explain(inputPath, value, document?.root.local === "CrossIndustryInvoice");
-    return document ? { shortMessage } : { inputPath, shortMessage };
-}
-/** One message per missing issue date or malformed date field. The detailed findings stay intact. */
-function dateFieldErrors(result) {
-    const fields = new Map();
-    for (const { inputPath, shortMessage } of result.errors) {
-        if (inputPath && shortMessage && !fields.has(inputPath)) {
-            fields.set(inputPath, { inputPath, shortMessage, docsUrl: DATE_HELP });
-        }
-    }
-    return [...fields.values()];
-}
-
-;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/codelists/country.js
-/**
- * GENERATED FILE — do not edit by hand.
- *
- * Source:  ConnectingEurope/eInvoicing-EN16931
- *          ubl/schematron/codelist/EN16931-UBL-codes.sch
- * Ref:     validation-1.3.16
- * Lists:   BR-CL-14 (ISO 3166-1 alpha-2)
- * Emitted: 2026-08-10 by scripts/build-codelists.mjs
- *
- * This is the same artefact the KoSIT validator evaluates, so a BR-CL finding
- * here and a BR-CL finding from KoSIT are drawn from one source of truth.
- * Regenerate with: node scripts/build-codelists.mjs
- */
-/**
- * ISO 3166-1 alpha-2 country codes, as admitted by BR-CL-14 for every
- * `cac:Country/cbc:IdentificationCode` in the document (BT-40 seller,
- * BT-55 buyer, BT-69 tax representative, BT-80 deliver-to).
- *
- * Note `1A` (Kosovo, the ISO "user-assigned" code the list carries) and
- * that Greece is `GR` here — `EL` is a VAT-number prefix only (BR-CO-09),
- * not a country code, and is deliberately absent.
- *
- * 251 codes.
- */
-const COUNTRY_CODES = Object.freeze([
-    "1A", "AD", "AE", "AF", "AG", "AI", "AL", "AM", "AO", "AQ", "AR", "AS",
-    "AT", "AU", "AW", "AX", "AZ", "BA", "BB", "BD", "BE", "BF", "BG", "BH",
-    "BI", "BJ", "BL", "BM", "BN", "BO", "BQ", "BR", "BS", "BT", "BV", "BW",
-    "BY", "BZ", "CA", "CC", "CD", "CF", "CG", "CH", "CI", "CK", "CL", "CM",
-    "CN", "CO", "CR", "CU", "CV", "CW", "CX", "CY", "CZ", "DE", "DJ", "DK",
-    "DM", "DO", "DZ", "EC", "EE", "EG", "EH", "ER", "ES", "ET", "FI", "FJ",
-    "FK", "FM", "FO", "FR", "GA", "GB", "GD", "GE", "GF", "GG", "GH", "GI",
-    "GL", "GM", "GN", "GP", "GQ", "GR", "GS", "GT", "GU", "GW", "GY", "HK",
-    "HM", "HN", "HR", "HT", "HU", "ID", "IE", "IL", "IM", "IN", "IO", "IQ",
-    "IR", "IS", "IT", "JE", "JM", "JO", "JP", "KE", "KG", "KH", "KI", "KM",
-    "KN", "KP", "KR", "KW", "KY", "KZ", "LA", "LB", "LC", "LI", "LK", "LR",
-    "LS", "LT", "LU", "LV", "LY", "MA", "MC", "MD", "ME", "MF", "MG", "MH",
-    "MK", "ML", "MM", "MN", "MO", "MP", "MQ", "MR", "MS", "MT", "MU", "MV",
-    "MW", "MX", "MY", "MZ", "NA", "NC", "NE", "NF", "NG", "NI", "NL", "NO",
-    "NP", "NR", "NU", "NZ", "OM", "PA", "PE", "PF", "PG", "PH", "PK", "PL",
-    "PM", "PN", "PR", "PS", "PT", "PW", "PY", "QA", "RE", "RO", "RS", "RU",
-    "RW", "SA", "SB", "SC", "SD", "SE", "SG", "SH", "SI", "SJ", "SK", "SL",
-    "SM", "SN", "SO", "SR", "SS", "ST", "SV", "SX", "SY", "SZ", "TC", "TD",
-    "TF", "TG", "TH", "TJ", "TK", "TL", "TM", "TN", "TO", "TR", "TT", "TV",
-    "TW", "TZ", "UA", "UG", "UM", "US", "UY", "UZ", "VA", "VC", "VE", "VG",
-    "VI", "VN", "VU", "WF", "WS", "XI", "YE", "YT", "ZA", "ZM", "ZW",
-]);
-/** Membership lookup for {@link COUNTRY_CODES}. */
-const COUNTRY_CODES_SET = new Set(COUNTRY_CODES);
-
-;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/totals.js
-/**
- * Document rounding, per EN 16931 §"Rounding" and BR-DEC-*: monetary amounts
- * carry at most two decimals, and document-level sums are sums of the *already
- * rounded* line amounts — not the rounded sum of unrounded lines. Getting this
- * backwards is the single most common cause of a BR-CO-10 / BR-CO-13 rejection.
- */
-/**
- * Half-up rounding to 2 decimals, away from zero.
- *
- * Neither `Math.round(x * 100) / 100` nor `toFixed(2)` is correct here:
- *   - `1.005 * 100` is 100.49999999999999 in IEEE 754, so `Math.round` yields
- *     1.00 where every tax authority expects 1.01 (same for 8.165, 8.575, …).
- *   - `(2.675).toFixed(2)` is "2.67", because toFixed works from the binary
- *     value rather than the decimal literal.
- * Re-normalising through `toPrecision(15)` discards the representation error
- * before the rounding decision is made, so half-up applies to the decimal the
- * caller actually wrote.
- */
-function round2(value) {
-    if (!Number.isFinite(value)) {
-        throw new RangeError(`Cannot round non-finite amount: ${value}`);
-    }
-    if (value === 0)
-        return 0;
-    const sign = value < 0 ? -1 : 1;
-    const scaled = Number((Math.abs(value) * 100).toPrecision(15));
-    return (sign * Math.round(scaled)) / 100;
-}
-/**
- * The largest absolute monetary amount this library computes with, including
- * every total it derives: 999,999,999,999.99.
- *
- * Not an EN 16931 rule — the standard sets no ceiling. It is a representation
- * limit of the number-based API: `round2` re-normalises through 15 significant
- * digits, and 14 digits of cents keeps every amount a digit inside that, where
- * a JS number still holds the cents exactly. Further out a sum would lose cents
- * without saying so, so the arithmetic refuses instead: `computeTotals` and the generators throw `AmountRangeError`,
- * and `validateInput` reports ATW-AMOUNT-OUT-OF-RANGE as a finding.
- */
-const MAX_MONETARY_AMOUNT = 999_999_999_999.99;
-const MAX_CENTS = 99999999999999n;
-/** An amount, or a total computed from amounts, is beyond `MAX_MONETARY_AMOUNT`. */
-class AmountRangeError extends RangeError {
-    /** The offending amount, as supplied or as computed. */
-    amount;
-    constructor(amount) {
-        super(`Monetary amount ${amount} exceeds the supported absolute maximum of ${MAX_MONETARY_AMOUNT}.`);
-        this.name = "AmountRangeError";
-        this.amount = amount;
-    }
-}
-/**
- * Totals are summed in exact integer cents. Each amount is rounded half-up
- * first (so the sum is of already-rounded amounts, as EN 16931 requires) and
- * then added as a BigInt, so a 10,000-line invoice cannot drift by the cent
- * that repeated float addition loses.
- */
-function toCents(value) {
-    if (Math.abs(value) > MAX_MONETARY_AMOUNT)
-        throw new AmountRangeError(value);
-    return BigInt(Math.round(round2(value) * 100));
-}
-function fromCents(value) {
-    if (value > MAX_CENTS || value < -MAX_CENTS) {
-        throw new AmountRangeError(Number(value) / 100);
-    }
-    return Number(value) / 100;
-}
-/** Σ of already-rounded amounts, exact, negative adjustments included. */
-function sumAmounts(values) {
-    return fromCents(values.reduce((sum, value) => sum + toCents(value), 0n));
-}
-/** numerator / denominator, rounded half-up away from zero, like `round2`. */
-function roundedRatio(numerator, denominator) {
-    const sign = numerator < 0n ? -1n : 1n;
-    const n = numerator < 0n ? -numerator : numerator;
-    return sign * ((2n * n + denominator) / (2n * denominator));
-}
-/**
- * Currencies with no minor unit (ISO 4217 exponent 0). Their VAT per
- * breakdown group (BT-117) is rounded to whole units: 1,234 JPY at 19% is
- * 234 JPY of VAT, not 234.46, which no one can pay. Until 2026-09-23 it was
- * computed in hundredths like every other currency; the amounts are still
- * written with two decimals (234.00), as EN 16931's decimal rules expect.
- */
-const ZERO_DECIMAL_CURRENCIES = new Set([
-    "BIF", "CLP", "DJF", "GNF", "ISK", "JPY", "KMF", "KRW", "PYG", "RWF", "UGX", "UYI", "VND", "VUV", "XAF", "XOF", "XPF",
-]);
-/** Render an amount for XML: always exactly 2 decimals, no exponent, no `-0`. */
-function totals_formatAmount(value) {
-    const rounded = round2(value);
-    return (rounded === 0 ? 0 : rounded).toFixed(2);
-}
-/**
- * Round half-up, away from zero, to an arbitrary number of decimals.
- *
- * The `toPrecision(15)` step is the same one `round2` uses and for the same
- * reason: it discards the binary representation error before the rounding
- * decision, so the caller's decimal literal is what gets rounded.
- */
-function roundTo(value, decimals) {
-    if (!Number.isFinite(value)) {
-        throw new RangeError(`Cannot round non-finite number: ${value}`);
-    }
-    if (value === 0)
-        return 0;
-    const factor = 10 ** decimals;
-    const sign = value < 0 ? -1 : 1;
-    const scaled = Number((Math.abs(value) * factor).toPrecision(15));
-    return (sign * Math.round(scaled)) / factor;
-}
-/**
- * Render a quantity or percentage at a fixed number of decimals.
- *
- * ⚠ `toFixed` alone is not enough, and this used to use it alone.
- * `(16.665).toFixed(2)` is `"16.66"` — toFixed works from the binary value, so
- * it both truncates and disagrees with half-up, which is the exact trap
- * `round2`'s docblock six lines above warns about. That mattered because the
- * VAT rate was rendered here while the VAT amount was computed from the
- * unrounded rate: a rate of 16.665 emitted BT-119 `16.66` against a BT-117
- * computed at 16.665%, and KoSIT rejected the document under BR-CO-17 and
- * BR-S-09 once the base was large enough for the discrepancy to clear the
- * ±0.02 tolerance (about 20,000). The rate is now normalised through
- * {@link roundTo} before `computeTotals` groups on it, so the two come from one
- * number, and this function rounds the same way.
- */
-function totals_formatNumber(value, decimals = 2) {
-    if (!Number.isFinite(value)) {
-        throw new RangeError(`Cannot format non-finite number: ${value}`);
-    }
-    const rounded = roundTo(value, decimals);
-    return (rounded === 0 ? 0 : rounded).toFixed(decimals);
-}
-// Ignore one floating-point step of noise near ordinary eight-place prices.
-// This must never cap precision on metered services with large quantities.
-const PRICE_NOISE_PLACES = 8;
-/**
- * Render a unit price (BT-146 item net price, BT-147 item price discount,
- * BT-148 item gross price) at its natural precision, never below two decimals.
- *
- * ⚠ These three terms were rendered with `formatAmount` until 0.4.0, which
- * force-rounds to two decimals. There is no BR-DEC rule capping BT-146 — see
- * the docblock in `rules-decimals.ts`, which says so explicitly — and per-unit
- * pricing routinely needs more: per-kilo, per-kWh, per-thousand-impressions.
- *
- * The damage was silent rather than loud. `quantity: 10000, unitPrice: 0.0345`
- * emitted a price of `0.03` beside a correctly computed line total of `345.00`,
- * so the document said 10000 × 0.03 = 345.00 and the price a human reads was
- * wrong by 71%. KoSIT *accepts* that document — no EN 16931 rule ties BT-146 to
- * BT-131 — so nothing downstream would ever have reported it. Our own
- * `generate → parse → validate` round trip did fail it, with five BR-CO
- * findings, which is how it surfaced.
- *
- * Two decimals is a floor, not a cap: `150` renders `"150.00"` so the common
- * case is unchanged and every committed fixture is byte-identical.
- */
-function totals_formatPrice(value) {
-    if (!Number.isFinite(value)) {
-        throw new RangeError(`Cannot format non-finite price: ${value}`);
-    }
-    if (value === 0)
-        return "0.00";
-    // `toFixed` switches to exponent notation at 1e21, and `xs:decimal` has no
-    // exponent form — `formatPrice(1e22)` produced the string "1e+22." before
-    // this guard, which is not a number in any syntax. Refuse loudly rather than
-    // write it: no invoice has a unit price of a sextillion, and a document
-    // carrying that text is rejected by every validator with a message that
-    // points at the wrong thing.
-    if (Math.abs(value) >= 1e21) {
-        throw new RangeError(`Cannot format the price ${value}: it is at or above 1e21, where JavaScript ` +
-            `switches to exponent notation and xs:decimal has no exponent form.`);
-    }
-    // Suppress noise such as 0.1 + 0.2 without losing a genuine ninth
-    // decimal. 10,000,000 × 0.000001234 must still agree with EUR 12.34.
-    const simple = Number(value.toFixed(PRICE_NOISE_PLACES));
-    const price = Math.abs(simple - value) <= Math.abs(value) * Number.EPSILON
-        ? simple : value;
-    // String gives the shortest round-tripping decimal. With the guard
-    // above, only small magnitudes can use scientific notation.
-    const [mantissa, exponent] = String(Math.abs(price)).split("e-");
-    const sign = price < 0 ? "-" : "";
-    if (exponent !== undefined) {
-        return sign + "0." + "0".repeat(Number(exponent) - 1) + mantissa.replace(".", "");
-    }
-    const [whole, decimals = ""] = mantissa.split(".");
-    return sign + whole + "." + decimals.padEnd(2, "0");
-}
-/** Maximum decimals kept on a quantity. See {@link formatQuantity}. */
-const MAX_QUANTITY_DECIMALS = 12;
-/**
- * Render a quantity (BT-129 invoiced quantity, BT-149 base quantity) at its
- * natural precision, never below four decimals.
- *
- * ⚠ Until 0.8.x quantities were written with `formatNumber(q, 4)`, while the
- * totals were computed from the unrounded quantity. `quantity: 3.3333333333`
- * therefore validated clean and generated `3.3333`, and the document's own
- * line amounts no longer multiplied out: PEPPOL-EN16931-R120 failed and the
- * payable amount a reader recomputes drifted (by 0.80 on one fuzzed Stripe
- * invoice). EN 16931 sets no decimal cap on BT-129, and Stripe's
- * `quantity_decimal` carries up to twelve, so twelve are kept. Four is the
- * floor so every committed fixture stays byte-identical.
- */
-function totals_formatQuantity(value) {
-    if (!Number.isFinite(value)) {
-        throw new RangeError(`Cannot format non-finite quantity: ${value}`);
-    }
-    if (Math.abs(value) >= 1e21) {
-        throw new RangeError(`Cannot format the quantity ${value}: it is at or above 1e21, where JavaScript ` +
-            `switches to exponent notation and xs:decimal has no exponent form.`);
-    }
-    const rounded = roundTo(value, MAX_QUANTITY_DECIMALS);
-    const fixed = (rounded === 0 ? 0 : rounded).toFixed(MAX_QUANTITY_DECIMALS);
-    const [whole, decimals = ""] = fixed.split(".");
-    const trimmed = decimals.replace(/0+$/, "");
-    const kept = trimmed.length < 4 ? decimals.slice(0, 4) : trimmed;
-    return `${whole}.${kept}`;
-}
-/** Categories whose VAT rate is fixed at zero (BR-AE-05, BR-Z-05, BR-E-05, BR-IC-05, BR-G-05). */
-const ZERO_RATE_CATEGORIES = [
-    "Z",
-    "E",
-    "AE",
-    "K",
-    "G",
+;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/schema-data.js
+// Generated by scripts/build-schema.py. See THIRD_PARTY_NOTICES.md.
+// UBL-Invoice-2.1.xsd SHA256 3a5aacd823f0e5b8f25ae7b5191c2002d5333ba351d87de9371ed62dca2b2b0c
+// UBL-CreditNote-2.1.xsd SHA256 1e117b6c1ab713604b29b0d685442a81a0c78a82575445ee8c43e6050cda7454
+// UBL-CommonAggregateComponents-2.1.xsd SHA256 580b5af6f68f7f556bd15945ba0e819cbf561442c81694f9b9468036ebedec4d
+// UBL-CommonBasicComponents-2.1.xsd SHA256 a3b349bf92e5cff26e303d2f05b7e00c884dcafcfd9e12755fb80289abf5e22e
+// UBL-UnqualifiedDataTypes-2.1.xsd SHA256 09052d406b4293e2a5f9c2bfee6df10ad4d8d5f0b36e24a6349d7f7936d89eb6
+// CCTS_CCT_SchemaModule-2.1.xsd SHA256 dd546e4809df86b6445589f69f0d6c9df162840ae386574ddfc1da7638103e15
+// CrossIndustryInvoice_100pD16B.xsd SHA256 3baf143b90f289d62c5dfb086aa51fa183490a2d0b38a40c6b31dcae0760f2ba
+// CrossIndustryInvoice_QualifiedDataType_100pD16B.xsd SHA256 6649215914728652e883662bec1d3eab008c215e86a59f3bb417db9723ee8c5c
+// CrossIndustryInvoice_ReusableAggregateBusinessInformationEntity_100pD16B.xsd SHA256 1c42244298a863bcc0b5196983ff0a5d084fcabe58aea77ef82b242e7cd0ddfd
+// CrossIndustryInvoice_UnqualifiedDataType_100pD16B.xsd SHA256 04fce6f6f28521886731294be18a4e6bb5cb3003456457d99ad5c4d3e652f497
+const namespaces = [
+    "urn:oasis:names:specification:ubl:schema:xsd:Invoice-2",
+    "urn:oasis:names:specification:ubl:schema:xsd:CommonExtensionComponents-2",
+    "urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2",
+    "urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2",
+    "urn:oasis:names:specification:ubl:schema:xsd:CreditNote-2",
+    "urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100",
+    "urn:un:unece:uncefact:data:standard:ReusableAggregateBusinessInformationEntity:100",
+    "urn:un:unece:uncefact:data:standard:UnqualifiedDataType:100",
+    "urn:un:unece:uncefact:data:standard:QualifiedDataType:100"
 ];
-/** Category O must not carry a VAT rate at all (BR-O-05). */
-const NO_RATE_CATEGORIES = ["O"];
-/**
- * Categories whose breakdown must NOT carry a VAT exemption reason
- * (BR-S-10, BR-Z-10, BR-AF-10, BR-AG-10).
- *
- * Exported because `rules-vat.ts` enforces the same list from the other side —
- * one definition, so a category added to the union cannot be classified
- * differently by the arithmetic and by the rule that checks it.
- */
-const REASON_FORBIDDEN_CATEGORIES = [
-    "S",
-    "Z",
-    "L",
-    "M",
-];
-/**
- * Default BT-120 exemption reason texts. AE/K/G/O have standard wording named
- * directly in BR-AE-10 / BR-IC-10 / BR-G-10 / BR-O-10; category E deliberately
- * has none, because the reason depends on which national exemption you claim.
- */
-const DEFAULT_EXEMPTION_REASONS = {
-    AE: "Reverse charge",
-    K: "Intra-Community supply",
-    G: "Export outside the EU",
-    O: "Not subject to VAT",
+const roots = {
+    "0:Invoice": 1,
+    "4:CreditNote": 119,
+    "5:CrossIndustryInvoice": 122
 };
-/**
- * Decimals kept on a VAT rate (BT-119, BT-152, BT-96/BT-103's category rate).
- *
- * The rate is rendered with `formatNumber(rate)` — two decimals — so this is
- * where the *computed* VAT amount has to be pinned as well. Until 0.4.0 it was
- * not: BT-117 was computed from the caller's unrounded rate while BT-119 was
- * written truncated, and a rate of 16.665 on a base of 100,000 produced
- * `RateApplicablePercent 16.66` against `CalculatedAmount 16665.00` — a KoSIT
- * REJECT under BR-CO-17 and BR-S-09, in both syntaxes.
- */
-const VAT_RATE_DECIMALS = 2;
-/**
- * Effective VAT rate for a line: categories with a fixed zero rate ignore a
- * stray input, and every rate is normalised to the precision it is written at.
- */
-function totals_effectiveRate(line) {
-    if (NO_RATE_CATEGORIES.includes(line.vatCategory))
-        return undefined;
-    if (ZERO_RATE_CATEGORIES.includes(line.vatCategory))
-        return 0;
-    const rate = line.vatRate ?? 0;
-    return Number.isFinite(rate) ? roundTo(rate, VAT_RATE_DECIMALS) : rate;
-}
-/**
- * The same normalisation for a document level allowance or charge (BT-96 /
- * BT-103). BG-20 and BG-21 carry their own category and rate, and the rules
- * that constrain them (BR-{S,Z,E,AE,IC,G,O}-06/-07) are the exact mirror of
- * the line rules, so the normalisation must be too — otherwise an allowance
- * and the line it discounts land in different VAT breakdown groups.
- */
-function totals_effectiveAllowanceChargeRate(entry) {
-    if (NO_RATE_CATEGORIES.includes(entry.vatCategory))
-        return undefined;
-    if (ZERO_RATE_CATEGORIES.includes(entry.vatCategory))
-        return 0;
-    const rate = entry.vatRate ?? 0;
-    return Number.isFinite(rate) ? roundTo(rate, VAT_RATE_DECIMALS) : rate;
-}
-/** Σ of a line's BG-27 allowances or BG-28 charges, each rounded first. */
-function sumLineAllowanceCharges(entries) {
-    if (!entries || entries.length === 0)
-        return 0;
-    let sum = 0n;
-    for (const entry of entries) {
-        const amount = entry?.amount;
-        if (typeof amount !== "number" || !Number.isFinite(amount))
-            continue;
-        sum += toCents(amount);
-    }
-    return fromCents(sum);
-}
-/**
- * BT-131 invoice line net amount.
- *
- *   BT-131 = BT-129 x (BT-146 / BT-149) − Σ BT-136 + Σ BT-141
- *
- * i.e. quantity times the unit price scaled by the price base quantity, less
- * the line allowances, plus the line charges. Rounded half-up at the end, once:
- * EN 16931 rounds the line amount, not its constituents, which is why a line
- * discount of 33.333% on 100.00 produces 66.67 and not 66.66.
- */
-function lineNetAmount(line) {
-    const base = line.baseQuantity ?? 1;
-    if (base === 0) {
-        throw new RangeError(`Line ${line.id}: baseQuantity (BT-149) must not be zero.`);
-    }
-    const gross = (line.quantity * line.unitPrice) / base;
-    const allowances = sumLineAllowanceCharges(line.allowances);
-    const charges = sumLineAllowanceCharges(line.charges);
-    return fromCents(toCents(round2(gross - allowances + charges)));
-}
-/** Σ BT-92 or Σ BT-99 over the document level entries, each rounded first. */
-function sumDocumentAllowanceCharges(entries) {
-    if (!entries || entries.length === 0)
-        return 0;
-    let sum = 0n;
-    for (const entry of entries) {
-        const amount = entry?.amount;
-        if (typeof amount !== "number" || !Number.isFinite(amount))
-            continue;
-        sum += toCents(amount);
-    }
-    return fromCents(sum);
-}
-/** The (category, rate) pair a line or a document allowance/charge belongs to. */
-const groupKey = (category, rate) => `${category}|${rate ?? ""}`;
-/**
- * Compute BG-22 document totals and the BG-23 VAT breakdown.
- *
- * Arithmetic, in the order the BR-CO rules require it:
- *   BT-131 per line, rounded to 2dp, net of BG-27 allowances and BG-28 charges
- *   BT-106 = Σ BT-131                                       (BR-CO-10)
- *   BT-107 = Σ BT-92  (document allowances)                 (BR-CO-11)
- *   BT-108 = Σ BT-99  (document charges)                    (BR-CO-12)
- *   BT-109 = BT-106 − BT-107 + BT-108                       (BR-CO-13)
- *   BT-116 per (category, rate) = Σ BT-131 − Σ BT-92 + Σ BT-99 in that group
- *                                                           (BR-S-08 and siblings)
- *   BT-117 = round2(BT-116 x BT-119 / 100)                  (BR-CO-17)
- *   BT-110 = Σ BT-117                                       (BR-CO-14)
- *   BT-112 = BT-109 + BT-110                                (BR-CO-15)
- *   BT-115 = BT-112 − BT-113 + BT-114                       (BR-CO-16)
- *
- * A document allowance and a document charge in the same (category, rate) group
- * net against each other inside BT-116; they do *not* cancel in BT-107/BT-108,
- * which stay separate sums. That asymmetry is deliberate in the standard: the
- * two totals are disclosures, the breakdown is the tax base.
- */
-function totals_computeTotals(inv) {
-    const lineNetAmounts = inv.lines.map(lineNetAmount);
-    const lineExtensionAmount = sumAmounts(lineNetAmounts);
-    const allowanceTotalAmount = sumDocumentAllowanceCharges(inv.allowances);
-    const chargeTotalAmount = sumDocumentAllowanceCharges(inv.charges);
-    const taxExclusiveAmount = sumAmounts([
-        lineExtensionAmount,
-        -allowanceTotalAmount,
-        chargeTotalAmount,
-    ]);
-    // Group by (category, rate). Insertion order is preserved, and lines are
-    // visited before document allowances and charges, so the breakdown comes out
-    // in the order the categories first appear on the invoice.
-    const groups = new Map();
-    const add = (category, rate, amount) => {
-        const key = groupKey(category, rate);
-        const existing = groups.get(key);
-        if (existing)
-            existing.taxable += toCents(amount);
-        else
-            groups.set(key, { category, rate, taxable: toCents(amount) });
-    };
-    for (const [index, line] of inv.lines.entries()) {
-        add(line.vatCategory, totals_effectiveRate(line), lineNetAmounts[index] ?? 0);
-    }
-    for (const entry of inv.allowances ?? []) {
-        if (!entry)
-            continue;
-        const amount = typeof entry.amount === "number" && Number.isFinite(entry.amount)
-            ? round2(entry.amount)
-            : 0;
-        add(entry.vatCategory, totals_effectiveAllowanceChargeRate(entry), -amount);
-    }
-    for (const entry of inv.charges ?? []) {
-        if (!entry)
-            continue;
-        const amount = typeof entry.amount === "number" && Number.isFinite(entry.amount)
-            ? round2(entry.amount)
-            : 0;
-        add(entry.vatCategory, totals_effectiveAllowanceChargeRate(entry), amount);
-    }
-    const wholeUnits = ZERO_DECIMAL_CURRENCIES.has(String(inv.currency ?? "").trim().toUpperCase());
-    const subtotals = [...groups.values()].map((group) => {
-        // The rate is normalised to VAT_RATE_DECIMALS (2), so rate x 100 is an
-        // integer and taxable x rate / 100 is one exact ratio over 10,000 (in
-        // cents), or over 1,000,000 (in whole units, then back to cents).
-        const rate = BigInt(Math.round((group.rate ?? 0) * 100));
-        const taxAmount = fromCents(wholeUnits
-            ? roundedRatio(group.taxable * rate, 1000000n) * 100n
-            : roundedRatio(group.taxable * rate, 10000n));
-        const reason = inv.vatExemptionReasons?.[group.category] ??
-            DEFAULT_EXEMPTION_REASONS[group.category];
-        const reasonCode = inv.vatExemptionReasonCodes?.[group.category];
-        const subtotal = {
-            category: group.category,
-            taxableAmount: fromCents(group.taxable),
-            taxAmount,
-        };
-        if (group.rate !== undefined)
-            subtotal.rate = group.rate;
-        // BR-S-10, BR-Z-10, BR-AF-10 and BR-AG-10 forbid an exemption reason on
-        // the breakdowns for S, Z, L and M — the four categories where tax is
-        // actually charged (or, for Z, charged at nothing), and so nothing is
-        // exempt and there is nothing to explain.
-        if (!REASON_FORBIDDEN_CATEGORIES.includes(group.category)) {
-            if (reason)
-                subtotal.exemptionReason = reason;
-            if (reasonCode)
-                subtotal.exemptionReasonCode = reasonCode;
+const records = [
+    "skip",
+    "sequence 1:UBLExtensions?0 2:UBLVersionID?2 2:CustomizationID?2 2:ProfileID?2 2:ProfileExecutionID?2 2:ID!2 2:CopyIndicator?3 2:UUID?2 2:IssueDate!4 2:IssueTime?5 2:DueDate?4 2:InvoiceTypeCode?6 2:Note*7 2:TaxPointDate?4 2:DocumentCurrencyCode?6 2:TaxCurrencyCode?6 2:PricingCurrencyCode?6 2:PaymentCurrencyCode?6 2:PaymentAlternativeCurrencyCode?6 2:AccountingCostCode?6 2:AccountingCost?7 2:LineCountNumeric?8 2:BuyerReference?7 3:InvoicePeriod*9 3:OrderReference?11 3:BillingReference*40 3:DespatchDocumentReference*12 3:ReceiptDocumentReference*12 3:StatementDocumentReference*12 3:OriginatorDocumentReference*12 3:ContractDocumentReference*12 3:AdditionalDocumentReference*12 3:ProjectReference*52 3:Signature*54 3:AccountingSupplierParty!55 3:AccountingCustomerParty!56 3:PayeeParty?16 3:BuyerCustomerParty?56 3:SellerSupplierParty?55 3:TaxRepresentativeParty?16 3:Delivery*57 3:DeliveryTerms?60 3:PaymentMeans*46 3:PaymentTerms*109 3:PrepaidPayment*117 3:AllowanceCharge*42 3:TaxExchangeRate?107 3:PricingExchangeRate?107 3:PaymentExchangeRate?107 3:PaymentAlternativeExchangeRate?107 3:TaxTotal*44 3:WithholdingTaxTotal*44 3:LegalMonetaryTotal!118 3:InvoiceLine+101",
+    "normalizedString schemeID schemeName schemeAgencyID schemeAgencyName schemeVersionID schemeDataURI schemeURI",
+    "boolean",
+    "date",
+    "time",
+    "normalizedString listID listAgencyID listAgencyName listName listVersionID name languageID listURI listSchemeURI",
+    "string languageID languageLocaleID",
+    "decimal format",
+    "sequence 2:StartDate?4 2:StartTime?5 2:EndDate?4 2:EndTime?5 2:DurationMeasure?10 2:DescriptionCode*6 2:Description*7",
+    "decimal !unitCode unitCodeListVersionID",
+    "sequence 2:ID!2 2:SalesOrderID?2 2:CopyIndicator?3 2:UUID?2 2:IssueDate?4 2:IssueTime?5 2:CustomerReference?7 2:OrderTypeCode?6 3:DocumentReference?12",
+    "sequence 2:ID!2 2:CopyIndicator?3 2:UUID?2 2:IssueDate?4 2:IssueTime?5 2:DocumentTypeCode?6 2:DocumentType?7 2:XPath*7 2:LanguageID?2 2:LocaleCode?6 2:VersionID?2 2:DocumentStatusCode?6 2:DocumentDescription*7 3:Attachment?13 3:ValidityPeriod?9 3:IssuerParty?16 3:ResultOfVerification?39",
+    "sequence 2:EmbeddedDocumentBinaryObject?14 3:ExternalReference?15",
+    "base64Binary format !mimeCode encodingCode characterSetCode uri filename",
+    "sequence 2:URI?2 2:DocumentHash?7 2:HashAlgorithmMethod?7 2:ExpiryDate?4 2:ExpiryTime?5 2:MimeCode?6 2:FormatCode?6 2:EncodingCode?6 2:CharacterSetCode?6 2:FileName?7 2:Description*7",
+    "sequence 2:MarkCareIndicator?3 2:MarkAttentionIndicator?3 2:WebsiteURI?2 2:LogoReferenceID?2 2:EndpointID?2 2:IndustryClassificationCode?6 3:PartyIdentification*17 3:PartyName*18 3:Language?19 3:PostalAddress?20 3:PhysicalLocation?24 3:PartyTaxScheme*25 3:PartyLegalEntity*27 3:Contact?31 3:Person*33 3:AgentParty?16 3:ServiceProviderParty*37 3:PowerOfAttorney*38 3:FinancialAccount?34",
+    "sequence 2:ID!2",
+    "sequence 2:Name!7",
+    "sequence 2:ID?2 2:Name?7 2:LocaleCode?6",
+    "sequence 2:ID?2 2:AddressTypeCode?6 2:AddressFormatCode?6 2:Postbox?7 2:Floor?7 2:Room?7 2:StreetName?7 2:AdditionalStreetName?7 2:BlockName?7 2:BuildingName?7 2:BuildingNumber?7 2:InhouseMail?7 2:Department?7 2:MarkAttention?7 2:MarkCare?7 2:PlotIdentification?7 2:CitySubdivisionName?7 2:CityName?7 2:PostalZone?7 2:CountrySubentity?7 2:CountrySubentityCode?6 2:Region?7 2:District?7 2:TimezoneOffset?7 3:AddressLine*21 3:Country?22 3:LocationCoordinate*23",
+    "sequence 2:Line!7",
+    "sequence 2:IdentificationCode?6 2:Name?7",
+    "sequence 2:CoordinateSystemCode?6 2:LatitudeDegreesMeasure?10 2:LatitudeMinutesMeasure?10 2:LatitudeDirectionCode?6 2:LongitudeDegreesMeasure?10 2:LongitudeMinutesMeasure?10 2:LongitudeDirectionCode?6 2:AltitudeMeasure?10",
+    "sequence 2:ID?2 2:Description*7 2:Conditions*7 2:CountrySubentity?7 2:CountrySubentityCode?6 2:LocationTypeCode?6 2:InformationURI?2 2:Name?7 3:ValidityPeriod*9 3:Address?20 3:SubsidiaryLocation*24 3:LocationCoordinate*23",
+    "sequence 2:RegistrationName?7 2:CompanyID?2 2:TaxLevelCode?6 2:ExemptionReasonCode?6 2:ExemptionReason*7 3:RegistrationAddress?20 3:TaxScheme!26",
+    "sequence 2:ID?2 2:Name?7 2:TaxTypeCode?6 2:CurrencyCode?6 3:JurisdictionRegionAddress*20",
+    "sequence 2:RegistrationName?7 2:CompanyID?2 2:RegistrationDate?4 2:RegistrationExpirationDate?4 2:CompanyLegalFormCode?6 2:CompanyLegalForm?7 2:SoleProprietorshipIndicator?3 2:CompanyLiquidationStatusCode?6 2:CorporateStockAmount?28 2:FullyPaidSharesIndicator?3 3:RegistrationAddress?20 3:CorporateRegistrationScheme?29 3:HeadOfficeParty?16 3:ShareholderParty*30",
+    "decimal !currencyID currencyCodeListVersionID",
+    "sequence 2:ID?2 2:Name?7 2:CorporateRegistrationTypeCode?6 3:JurisdictionRegionAddress*20",
+    "sequence 2:PartecipationPercent?8 3:Party?16",
+    "sequence 2:ID?2 2:Name?7 2:Telephone?7 2:Telefax?7 2:ElectronicMail?7 2:Note*7 3:OtherCommunication*32",
+    "sequence 2:ChannelCode?6 2:Channel?7 2:Value?7",
+    "sequence 2:ID?2 2:FirstName?7 2:FamilyName?7 2:Title?7 2:MiddleName?7 2:OtherName?7 2:NameSuffix?7 2:JobTitle?7 2:NationalityID?2 2:GenderCode?6 2:BirthDate?4 2:BirthplaceName?7 2:OrganizationDepartment?7 3:Contact?31 3:FinancialAccount?34 3:IdentityDocumentReference*12 3:ResidenceAddress?20",
+    "sequence 2:ID?2 2:Name?7 2:AliasName?7 2:AccountTypeCode?6 2:AccountFormatCode?6 2:CurrencyCode?6 2:PaymentNote*7 3:FinancialInstitutionBranch?35 3:Country?22",
+    "sequence 2:ID?2 2:Name?7 3:FinancialInstitution?36 3:Address?20",
+    "sequence 2:ID?2 2:Name?7 3:Address?20",
+    "sequence 2:ID?2 2:ServiceTypeCode?6 2:ServiceType*7 3:Party!16 3:SellerContact?31",
+    "sequence 2:ID?2 2:IssueDate?4 2:IssueTime?5 2:Description*7 3:NotaryParty?16 3:AgentParty!16 3:WitnessParty*16 3:MandateDocumentReference*12",
+    "sequence 2:ValidatorID?2 2:ValidationResultCode?6 2:ValidationDate?4 2:ValidationTime?5 2:ValidateProcess?7 2:ValidateTool?7 2:ValidateToolVersion?7 3:SignatoryParty?16",
+    "sequence 3:InvoiceDocumentReference?12 3:SelfBilledInvoiceDocumentReference?12 3:CreditNoteDocumentReference?12 3:SelfBilledCreditNoteDocumentReference?12 3:DebitNoteDocumentReference?12 3:ReminderDocumentReference?12 3:AdditionalDocumentReference?12 3:BillingReferenceLine*41",
+    "sequence 2:ID!2 2:Amount?28 3:AllowanceCharge*42",
+    "sequence 2:ID?2 2:ChargeIndicator!3 2:AllowanceChargeReasonCode?6 2:AllowanceChargeReason*7 2:MultiplierFactorNumeric?8 2:PrepaidIndicator?3 2:SequenceNumeric?8 2:Amount!28 2:BaseAmount?28 2:AccountingCostCode?6 2:AccountingCost?7 2:PerUnitAmount?28 3:TaxCategory*43 3:TaxTotal?44 3:PaymentMeans*46",
+    "sequence 2:ID?2 2:Name?7 2:Percent?8 2:BaseUnitMeasure?10 2:PerUnitAmount?28 2:TaxExemptionReasonCode?6 2:TaxExemptionReason*7 2:TierRange?7 2:TierRatePercent?8 3:TaxScheme!26",
+    "sequence 2:TaxAmount!28 2:RoundingAmount?28 2:TaxEvidenceIndicator?3 2:TaxIncludedIndicator?3 3:TaxSubtotal*45",
+    "sequence 2:TaxableAmount?28 2:TaxAmount!28 2:CalculationSequenceNumeric?8 2:TransactionCurrencyTaxAmount?28 2:Percent?8 2:BaseUnitMeasure?10 2:PerUnitAmount?28 2:TierRange?7 2:TierRatePercent?8 3:TaxCategory!43",
+    "sequence 2:ID?2 2:PaymentMeansCode!6 2:PaymentDueDate?4 2:PaymentChannelCode?6 2:InstructionID?2 2:InstructionNote*7 2:PaymentID*2 3:CardAccount?47 3:PayerFinancialAccount?34 3:PayeeFinancialAccount?34 3:CreditAccount?48 3:PaymentMandate?49 3:TradeFinancing?51",
+    "sequence 2:PrimaryAccountNumberID!2 2:NetworkID!2 2:CardTypeCode?6 2:ValidityStartDate?4 2:ExpiryDate?4 2:IssuerID?2 2:IssueNumberID?2 2:CV2ID?2 2:CardChipCode?6 2:ChipApplicationID?2 2:HolderName?7",
+    "sequence 2:AccountID!2",
+    "sequence 2:ID?2 2:MandateTypeCode?6 2:MaximumPaymentInstructionsNumeric?8 2:MaximumPaidAmount?28 2:SignatureID?2 3:PayerParty?16 3:PayerFinancialAccount?34 3:ValidityPeriod?9 3:PaymentReversalPeriod?9 3:Clause*50",
+    "sequence 2:ID?2 2:Content*7",
+    "sequence 2:ID?2 2:FinancingInstrumentCode?6 3:ContractDocumentReference?12 3:DocumentReference*12 3:FinancingParty!16 3:FinancingFinancialAccount?34 3:Clause*50",
+    "sequence 2:ID!2 2:UUID?2 2:IssueDate?4 3:WorkPhaseReference*53",
+    "sequence 2:ID?2 2:WorkPhaseCode?6 2:WorkPhase*7 2:ProgressPercent?8 2:StartDate?4 2:EndDate?4 3:WorkOrderDocumentReference*12",
+    "sequence 2:ID!2 2:Note*7 2:ValidationDate?4 2:ValidationTime?5 2:ValidatorID?2 2:CanonicalizationMethod?7 2:SignatureMethod?7 3:SignatoryParty?16 3:DigitalSignatureAttachment?13 3:OriginalDocumentReference?12",
+    "sequence 2:CustomerAssignedAccountID?2 2:AdditionalAccountID*2 2:DataSendingCapability?7 3:Party?16 3:DespatchContact?31 3:AccountingContact?31 3:SellerContact?31",
+    "sequence 2:CustomerAssignedAccountID?2 2:SupplierAssignedAccountID?2 2:AdditionalAccountID*2 3:Party?16 3:DeliveryContact?31 3:AccountingContact?31 3:BuyerContact?31",
+    "sequence 2:ID?2 2:Quantity?58 2:MinimumQuantity?58 2:MaximumQuantity?58 2:ActualDeliveryDate?4 2:ActualDeliveryTime?5 2:LatestDeliveryDate?4 2:LatestDeliveryTime?5 2:ReleaseID?2 2:TrackingID?2 3:DeliveryAddress?20 3:DeliveryLocation?24 3:AlternativeDeliveryLocation?24 3:RequestedDeliveryPeriod?9 3:PromisedDeliveryPeriod?9 3:EstimatedDeliveryPeriod?9 3:CarrierParty?16 3:DeliveryParty?16 3:NotifyParty*16 3:Despatch?59 3:DeliveryTerms*60 3:MinimumDeliveryUnit?61 3:MaximumDeliveryUnit?61 3:Shipment?62",
+    "decimal unitCode unitCodeListID unitCodeListAgencyID unitCodeListAgencyName",
+    "sequence 2:ID?2 2:RequestedDespatchDate?4 2:RequestedDespatchTime?5 2:EstimatedDespatchDate?4 2:EstimatedDespatchTime?5 2:ActualDespatchDate?4 2:ActualDespatchTime?5 2:GuaranteedDespatchDate?4 2:GuaranteedDespatchTime?5 2:ReleaseID?2 2:Instructions*7 3:DespatchAddress?20 3:DespatchLocation?24 3:DespatchParty?16 3:CarrierParty?16 3:NotifyParty*16 3:Contact?31 3:EstimatedDespatchPeriod?9 3:RequestedDespatchPeriod?9",
+    "sequence 2:ID?2 2:SpecialTerms*7 2:LossRiskResponsibilityCode?6 2:LossRisk*7 2:Amount?28 3:DeliveryLocation?24 3:AllowanceCharge?42",
+    "sequence 2:BatchQuantity!58 2:ConsumerUnitQuantity?58 2:HazardousRiskIndicator?3",
+    "sequence 2:ID!2 2:ShippingPriorityLevelCode?6 2:HandlingCode?6 2:HandlingInstructions*7 2:Information*7 2:GrossWeightMeasure?10 2:NetWeightMeasure?10 2:NetNetWeightMeasure?10 2:GrossVolumeMeasure?10 2:NetVolumeMeasure?10 2:TotalGoodsItemQuantity?58 2:TotalTransportHandlingUnitQuantity?58 2:InsuranceValueAmount?28 2:DeclaredCustomsValueAmount?28 2:DeclaredForCarriageValueAmount?28 2:DeclaredStatisticsValueAmount?28 2:FreeOnBoardValueAmount?28 2:SpecialInstructions*7 2:DeliveryInstructions*7 2:SplitConsignmentIndicator?3 2:ConsignmentQuantity?58 3:Consignment*63 3:GoodsItem*99 3:ShipmentStage*113 3:Delivery?57 3:TransportHandlingUnit*82 3:ReturnAddress?20 3:OriginAddress?20 3:FirstArrivalPortLocation?24 3:LastExitPortLocation?24 3:ExportCountry?22 3:FreightAllowanceCharge*42",
+    "sequence 2:ID!2 2:CarrierAssignedID?2 2:ConsigneeAssignedID?2 2:ConsignorAssignedID?2 2:FreightForwarderAssignedID?2 2:BrokerAssignedID?2 2:ContractedCarrierAssignedID?2 2:PerformingCarrierAssignedID?2 2:SummaryDescription*7 2:TotalInvoiceAmount?28 2:DeclaredCustomsValueAmount?28 2:TariffDescription*7 2:TariffCode?6 2:InsurancePremiumAmount?28 2:GrossWeightMeasure?10 2:NetWeightMeasure?10 2:NetNetWeightMeasure?10 2:ChargeableWeightMeasure?10 2:GrossVolumeMeasure?10 2:NetVolumeMeasure?10 2:LoadingLengthMeasure?10 2:Remarks*7 2:HazardousRiskIndicator?3 2:AnimalFoodIndicator?3 2:HumanFoodIndicator?3 2:LivestockIndicator?3 2:BulkCargoIndicator?3 2:ContainerizedIndicator?3 2:GeneralCargoIndicator?3 2:SpecialSecurityIndicator?3 2:ThirdPartyPayerIndicator?3 2:CarrierServiceInstructions*7 2:CustomsClearanceServiceInstructions*7 2:ForwarderServiceInstructions*7 2:SpecialServiceInstructions*7 2:SequenceID?2 2:ShippingPriorityLevelCode?6 2:HandlingCode?6 2:HandlingInstructions*7 2:Information*7 2:TotalGoodsItemQuantity?58 2:TotalTransportHandlingUnitQuantity?58 2:InsuranceValueAmount?28 2:DeclaredForCarriageValueAmount?28 2:DeclaredStatisticsValueAmount?28 2:FreeOnBoardValueAmount?28 2:SpecialInstructions*7 2:SplitConsignmentIndicator?3 2:DeliveryInstructions*7 2:ConsignmentQuantity?58 2:ConsolidatableIndicator?3 2:HaulageInstructions*7 2:LoadingSequenceID?2 2:ChildConsignmentQuantity?58 2:TotalPackagesQuantity?58 3:ConsolidatedShipment*62 3:CustomsDeclaration*64 3:RequestedPickupTransportEvent?65 3:RequestedDeliveryTransportEvent?65 3:PlannedPickupTransportEvent?65 3:PlannedDeliveryTransportEvent?65 3:Status*66 3:ChildConsignment*63 3:ConsigneeParty?16 3:ExporterParty?16 3:ConsignorParty?16 3:ImporterParty?16 3:CarrierParty?16 3:FreightForwarderParty?16 3:NotifyParty?16 3:OriginalDespatchParty?16 3:FinalDeliveryParty?16 3:PerformingCarrierParty?16 3:SubstituteCarrierParty?16 3:LogisticsOperatorParty?16 3:TransportAdvisorParty?16 3:HazardousItemNotificationParty?16 3:InsuranceParty?16 3:MortgageHolderParty?16 3:BillOfLadingHolderParty?16 3:OriginalDepartureCountry?22 3:FinalDestinationCountry?22 3:TransitCountry*22 3:TransportContract?68 3:TransportEvent*65 3:OriginalDespatchTransportationService?69 3:FinalDeliveryTransportationService?69 3:DeliveryTerms?60 3:PaymentTerms?109 3:CollectPaymentTerms?109 3:DisbursementPaymentTerms?109 3:PrepaidPaymentTerms?109 3:FreightAllowanceCharge*42 3:ExtraAllowanceCharge*42 3:MainCarriageShipmentStage*113 3:PreCarriageShipmentStage*113 3:OnCarriageShipmentStage*113 3:TransportHandlingUnit*82 3:FirstArrivalPortLocation?24 3:LastExitPortLocation?24",
+    "sequence 2:ID!2 3:IssuerParty?16",
+    "sequence 2:IdentificationID?2 2:OccurrenceDate?4 2:OccurrenceTime?5 2:TransportEventTypeCode?6 2:Description*7 2:CompletionIndicator?3 3:ReportedShipment?62 3:CurrentStatus*66 3:Contact*31 3:Location?24 3:Signature?54 3:Period*9",
+    "sequence 2:ConditionCode?6 2:ReferenceDate?4 2:ReferenceTime?5 2:Description*7 2:StatusReasonCode?6 2:StatusReason*7 2:SequenceID?2 2:Text*7 2:IndicationIndicator?3 2:Percent?8 2:ReliabilityPercent?8 3:Condition*67",
+    "sequence 2:AttributeID!2 2:Measure?10 2:Description*7 2:MinimumMeasure?10 2:MaximumMeasure?10",
+    "sequence 2:ID?2 2:IssueDate?4 2:IssueTime?5 2:NominationDate?4 2:NominationTime?5 2:ContractTypeCode?6 2:ContractType?7 2:Note*7 2:VersionID?2 2:Description*7 3:ValidityPeriod?9 3:ContractDocumentReference*12 3:NominationPeriod?9 3:ContractualDelivery?57",
+    "sequence 2:TransportServiceCode!6 2:TariffClassCode?6 2:Priority?7 2:FreightRateClassCode?6 2:TransportationServiceDescription*7 2:TransportationServiceDetailsURI?2 2:NominationDate?4 2:NominationTime?5 2:Name?7 2:SequenceNumeric?8 3:TransportEquipment*70 3:SupportedTransportEquipment*70 3:UnsupportedTransportEquipment*70 3:CommodityClassification*88 3:SupportedCommodityClassification*88 3:UnsupportedCommodityClassification*88 3:TotalCapacityDimension?71 3:ShipmentStage*113 3:TransportEvent*65 3:ResponsibleTransportServiceProviderParty?16 3:EnvironmentalEmission*114 3:EstimatedDurationPeriod?9 3:ScheduledServiceFrequency*116",
+    "sequence 2:ID?2 2:ReferencedConsignmentID*2 2:TransportEquipmentTypeCode?6 2:ProviderTypeCode?6 2:OwnerTypeCode?6 2:SizeTypeCode?6 2:DispositionCode?6 2:FullnessIndicationCode?6 2:RefrigerationOnIndicator?3 2:Information*7 2:ReturnabilityIndicator?3 2:LegalStatusIndicator?3 2:AirFlowPercent?8 2:HumidityPercent?8 2:AnimalFoodApprovedIndicator?3 2:HumanFoodApprovedIndicator?3 2:DangerousGoodsApprovedIndicator?3 2:RefrigeratedIndicator?3 2:Characteristics?7 2:DamageRemarks*7 2:Description*7 2:SpecialTransportRequirements*7 2:GrossWeightMeasure?10 2:GrossVolumeMeasure?10 2:TareWeightMeasure?10 2:TrackingDeviceCode?6 2:PowerIndicator?3 2:TraceID?2 3:MeasurementDimension*71 3:TransportEquipmentSeal*72 3:MinimumTemperature?73 3:MaximumTemperature?73 3:ProviderParty?16 3:LoadingProofParty?16 3:SupplierParty?55 3:OwnerParty?16 3:OperatingParty?16 3:LoadingLocation?24 3:UnloadingLocation?24 3:StorageLocation?24 3:PositioningTransportEvent*65 3:QuarantineTransportEvent*65 3:DeliveryTransportEvent*65 3:PickupTransportEvent*65 3:HandlingTransportEvent*65 3:LoadingTransportEvent*65 3:TransportEvent*65 3:ApplicableTransportMeans?74 3:HaulageTradingTerms*80 3:HazardousGoodsTransit*81 3:PackagedTransportHandlingUnit*82 3:ServiceAllowanceCharge*42 3:FreightAllowanceCharge*42 3:AttachedTransportEquipment*70 3:Delivery?57 3:Pickup?111 3:Despatch?59 3:ShipmentDocumentReference*12 3:ContainedInTransportEquipment*70 3:Package*98 3:GoodsItem*99",
+    "sequence 2:AttributeID!2 2:Measure?10 2:Description*7 2:MinimumMeasure?10 2:MaximumMeasure?10",
+    "sequence 2:ID!2 2:SealIssuerTypeCode?6 2:Condition?7 2:SealStatusCode?6 2:SealingPartyType?7",
+    "sequence 2:AttributeID!2 2:Measure!10 2:Description*7",
+    "sequence 2:JourneyID?2 2:RegistrationNationalityID?2 2:RegistrationNationality*7 2:DirectionCode?6 2:TransportMeansTypeCode?6 2:TradeServiceCode?6 3:Stowage?75 3:AirTransport?76 3:RoadTransport?77 3:RailTransport?78 3:MaritimeTransport?79 3:OwnerParty?16 3:MeasurementDimension*71",
+    "sequence 2:LocationID?2 2:Location*7 3:MeasurementDimension*71",
+    "sequence 2:AircraftID!2",
+    "sequence 2:LicensePlateID!2",
+    "sequence 2:TrainID!2 2:RailCarID?2",
+    "sequence 2:VesselID?2 2:VesselName?7 2:RadioCallSignID?2 2:ShipsRequirements*7 2:GrossTonnageMeasure?10 2:NetTonnageMeasure?10 3:RegistryCertificateDocumentReference?12 3:RegistryPortLocation?24",
+    "sequence 2:Information*7 2:Reference?7 3:ApplicableAddress?20",
+    "sequence 2:TransportEmergencyCardCode?6 2:PackingCriteriaCode?6 2:HazardousRegulationCode?6 2:InhalationToxicityZoneCode?6 2:TransportAuthorizationCode?6 3:MaximumTemperature?73 3:MinimumTemperature?73",
+    "sequence 2:ID?2 2:TransportHandlingUnitTypeCode?6 2:HandlingCode?6 2:HandlingInstructions*7 2:HazardousRiskIndicator?3 2:TotalGoodsItemQuantity?58 2:TotalPackageQuantity?58 2:DamageRemarks*7 2:ShippingMarks*7 2:TraceID?2 3:HandlingUnitDespatchLine*83 3:ActualPackage*98 3:ReceivedHandlingUnitReceiptLine*112 3:TransportEquipment*70 3:TransportMeans*74 3:HazardousGoodsTransit*81 3:MeasurementDimension*71 3:MinimumTemperature?73 3:MaximumTemperature?73 3:GoodsItem*99 3:FloorSpaceMeasurementDimension?71 3:PalletSpaceMeasurementDimension?71 3:ShipmentDocumentReference*12 3:Status*66 3:CustomsDeclaration*64 3:ReferencedShipment*62 3:Package*98",
+    "sequence 2:ID!2 2:UUID?2 2:Note*7 2:LineStatusCode?6 2:DeliveredQuantity?58 2:BackorderQuantity?58 2:BackorderReason*7 2:OutstandingQuantity?58 2:OutstandingReason*7 2:OversupplyQuantity?58 3:OrderLineReference+84 3:DocumentReference*12 3:Item!85 3:Shipment*62",
+    "sequence 2:LineID!2 2:SalesOrderLineID?2 2:UUID?2 2:LineStatusCode?6 3:OrderReference?11",
+    "sequence 2:Description*7 2:PackQuantity?58 2:PackSizeNumeric?8 2:CatalogueIndicator?3 2:Name?7 2:HazardousRiskIndicator?3 2:AdditionalInformation*7 2:Keyword*7 2:BrandName*7 2:ModelName*7 3:BuyersItemIdentification?86 3:SellersItemIdentification?86 3:ManufacturersItemIdentification*86 3:StandardItemIdentification?86 3:CatalogueItemIdentification?86 3:AdditionalItemIdentification*86 3:CatalogueDocumentReference?12 3:ItemSpecificationDocumentReference*12 3:OriginCountry?22 3:CommodityClassification*88 3:TransactionConditions*89 3:HazardousItem*90 3:ClassifiedTaxCategory*43 3:AdditionalItemProperty*92 3:ManufacturerParty*16 3:InformationContentProviderParty?16 3:OriginAddress*20 3:ItemInstance*95 3:Certificate*97 3:Dimension*71",
+    "sequence 2:ID!2 2:ExtendedID?2 2:BarcodeSymbologyID?2 3:PhysicalAttribute*87 3:MeasurementDimension*71 3:IssuerParty?16",
+    "sequence 2:AttributeID!2 2:PositionCode?6 2:DescriptionCode?6 2:Description*7",
+    "sequence 2:NatureCode?6 2:CargoTypeCode?6 2:CommodityCode?6 2:ItemClassificationCode?6",
+    "sequence 2:ID?2 2:ActionCode?6 2:Description*7 3:DocumentReference*12",
+    "sequence 2:ID?2 2:PlacardNotation?7 2:PlacardEndorsement?7 2:AdditionalInformation*7 2:UNDGCode?6 2:EmergencyProceduresCode?6 2:MedicalFirstAidGuideCode?6 2:TechnicalName?7 2:CategoryName?7 2:HazardousCategoryCode?6 2:UpperOrangeHazardPlacardID?2 2:LowerOrangeHazardPlacardID?2 2:MarkingID?2 2:HazardClassID?2 2:NetWeightMeasure?10 2:NetVolumeMeasure?10 2:Quantity?58 3:ContactParty?16 3:SecondaryHazard*91 3:HazardousGoodsTransit*81 3:EmergencyTemperature?73 3:FlashpointTemperature?73 3:AdditionalTemperature*73",
+    "sequence 2:ID?2 2:PlacardNotation?7 2:PlacardEndorsement?7 2:EmergencyProceduresCode?6 2:Extension*7",
+    "sequence 2:ID?2 2:Name!7 2:NameCode?6 2:TestMethod?7 2:Value?7 2:ValueQuantity?58 2:ValueQualifier*7 2:ImportanceCode?6 2:ListValue*7 3:UsabilityPeriod?9 3:ItemPropertyGroup*93 3:RangeDimension?71 3:ItemPropertyRange?94",
+    "sequence 2:ID!2 2:Name?7 2:ImportanceCode?6",
+    "sequence 2:MinimumValue?7 2:MaximumValue?7",
+    "sequence 2:ProductTraceID?2 2:ManufactureDate?4 2:ManufactureTime?5 2:BestBeforeDate?4 2:RegistrationID?2 2:SerialID?2 3:AdditionalItemProperty*92 3:LotIdentification?96",
+    "sequence 2:LotNumberID?2 2:ExpiryDate?4 3:AdditionalItemProperty*92",
+    "sequence 2:ID!2 2:CertificateTypeCode!6 2:CertificateType!7 2:Remarks*7 3:IssuerParty!16 3:DocumentReference*12 3:Signature*54",
+    "sequence 2:ID?2 2:Quantity?58 2:ReturnableMaterialIndicator?3 2:PackageLevelCode?6 2:PackagingTypeCode?6 2:PackingMaterial*7 2:TraceID?2 3:ContainedPackage*98 3:ContainingTransportEquipment?70 3:GoodsItem*99 3:MeasurementDimension*71 3:DeliveryUnit*61 3:Delivery?57 3:Pickup?111 3:Despatch?59",
+    "sequence 2:ID?2 2:SequenceNumberID?2 2:Description*7 2:HazardousRiskIndicator?3 2:DeclaredCustomsValueAmount?28 2:DeclaredForCarriageValueAmount?28 2:DeclaredStatisticsValueAmount?28 2:FreeOnBoardValueAmount?28 2:InsuranceValueAmount?28 2:ValueAmount?28 2:GrossWeightMeasure?10 2:NetWeightMeasure?10 2:NetNetWeightMeasure?10 2:ChargeableWeightMeasure?10 2:GrossVolumeMeasure?10 2:NetVolumeMeasure?10 2:Quantity?58 2:PreferenceCriterionCode?6 2:RequiredCustomsID?2 2:CustomsStatusCode?6 2:CustomsTariffQuantity?58 2:CustomsImportClassifiedIndicator?3 2:ChargeableQuantity?58 2:ReturnableQuantity?58 2:TraceID?2 3:Item*85 3:GoodsItemContainer*100 3:FreightAllowanceCharge*42 3:InvoiceLine*101 3:Temperature*73 3:ContainedGoodsItem*99 3:OriginAddress?20 3:Delivery?57 3:Pickup?111 3:Despatch?59 3:MeasurementDimension*71 3:ContainingPackage*98 3:ShipmentDocumentReference?12 3:MinimumTemperature?73 3:MaximumTemperature?73",
+    "sequence 2:ID!2 2:Quantity?58 3:TransportEquipment*70",
+    "sequence 2:ID!2 2:UUID?2 2:Note*7 2:InvoicedQuantity?58 2:LineExtensionAmount!28 2:TaxPointDate?4 2:AccountingCostCode?6 2:AccountingCost?7 2:PaymentPurposeCode?6 2:FreeOfChargeIndicator?3 3:InvoicePeriod*9 3:OrderLineReference*84 3:DespatchLineReference*102 3:ReceiptLineReference*102 3:BillingReference*40 3:DocumentReference*12 3:PricingReference?103 3:OriginatorParty?16 3:Delivery*57 3:PaymentTerms*109 3:AllowanceCharge*42 3:TaxTotal*44 3:WithholdingTaxTotal*44 3:Item!85 3:Price?105 3:DeliveryTerms?60 3:SubInvoiceLine*101 3:ItemPriceExtension?110",
+    "sequence 2:LineID!2 2:UUID?2 2:LineStatusCode?6 3:DocumentReference?12",
+    "sequence 3:OriginalItemLocationQuantity?104 3:AlternativeConditionPrice*105",
+    "sequence 2:LeadTimeMeasure?10 2:MinimumQuantity?58 2:MaximumQuantity?58 2:HazardousRiskIndicator?3 2:TradingRestrictions*7 3:ApplicableTerritoryAddress*20 3:Price?105 3:DeliveryUnit*61 3:ApplicableTaxCategory*43 3:Package?98 3:AllowanceCharge*42 3:DependentPriceReference?108",
+    "sequence 2:PriceAmount!28 2:BaseQuantity?58 2:PriceChangeReason*7 2:PriceTypeCode?6 2:PriceType?7 2:OrderableUnitFactorRate?8 3:ValidityPeriod*9 3:PriceList?106 3:AllowanceCharge*42 3:PricingExchangeRate?107",
+    "sequence 2:ID?2 2:StatusCode?6 3:ValidityPeriod*9 3:PreviousPriceList?106",
+    "sequence 2:SourceCurrencyCode!6 2:SourceCurrencyBaseRate?8 2:TargetCurrencyCode!6 2:TargetCurrencyBaseRate?8 2:ExchangeMarketID?2 2:CalculationRate?8 2:MathematicOperatorCode?6 2:Date?4 3:ForeignExchangeContract?68",
+    "sequence 2:Percent?8 3:LocationAddress?20 3:DependentLineReference?102",
+    "sequence 2:ID?2 2:PaymentMeansID*2 2:PrepaidPaymentReferenceID?2 2:Note*7 2:ReferenceEventCode?6 2:SettlementDiscountPercent?8 2:PenaltySurchargePercent?8 2:PaymentPercent?8 2:Amount?28 2:SettlementDiscountAmount?28 2:PenaltyAmount?28 2:PaymentTermsDetailsURI?2 2:PaymentDueDate?4 2:InstallmentDueDate?4 2:InvoicingPartyReference?7 3:SettlementPeriod?9 3:PenaltyPeriod?9 3:ExchangeRate?107 3:ValidityPeriod?9",
+    "sequence 2:Amount!28 3:TaxTotal*44",
+    "sequence 2:ID?2 2:ActualPickupDate?4 2:ActualPickupTime?5 2:EarliestPickupDate?4 2:EarliestPickupTime?5 2:LatestPickupDate?4 2:LatestPickupTime?5 3:PickupLocation?24 3:PickupParty?16",
+    "sequence 2:ID!2 2:UUID?2 2:Note*7 2:ReceivedQuantity?58 2:ShortQuantity?58 2:ShortageActionCode?6 2:RejectedQuantity?58 2:RejectReasonCode?6 2:RejectReason*7 2:RejectActionCode?6 2:QuantityDiscrepancyCode?6 2:OversupplyQuantity?58 2:ReceivedDate?4 2:TimingComplaintCode?6 2:TimingComplaint?7 3:OrderLineReference?84 3:DespatchLineReference*102 3:DocumentReference*12 3:Item*85 3:Shipment*62",
+    "sequence 2:ID?2 2:TransportModeCode?6 2:TransportMeansTypeCode?6 2:TransitDirectionCode?6 2:PreCarriageIndicator?3 2:OnCarriageIndicator?3 2:EstimatedDeliveryDate?4 2:EstimatedDeliveryTime?5 2:RequiredDeliveryDate?4 2:RequiredDeliveryTime?5 2:LoadingSequenceID?2 2:SuccessiveSequenceID?2 2:Instructions*7 2:DemurrageInstructions*7 2:CrewQuantity?58 2:PassengerQuantity?58 3:TransitPeriod?9 3:CarrierParty*16 3:TransportMeans?74 3:LoadingPortLocation?24 3:UnloadingPortLocation?24 3:TransshipPortLocation?24 3:LoadingTransportEvent?65 3:ExaminationTransportEvent?65 3:AvailabilityTransportEvent?65 3:ExportationTransportEvent?65 3:DischargeTransportEvent?65 3:WarehousingTransportEvent?65 3:TakeoverTransportEvent?65 3:OptionalTakeoverTransportEvent?65 3:DropoffTransportEvent?65 3:ActualPickupTransportEvent?65 3:DeliveryTransportEvent?65 3:ReceiptTransportEvent?65 3:StorageTransportEvent?65 3:AcceptanceTransportEvent?65 3:TerminalOperatorParty?16 3:CustomsAgentParty?16 3:EstimatedTransitPeriod?9 3:FreightAllowanceCharge*42 3:FreightChargeLocation?24 3:DetentionTransportEvent*65 3:RequestedDepartureTransportEvent?65 3:RequestedArrivalTransportEvent?65 3:RequestedWaypointTransportEvent*65 3:PlannedDepartureTransportEvent?65 3:PlannedArrivalTransportEvent?65 3:PlannedWaypointTransportEvent*65 3:ActualDepartureTransportEvent?65 3:ActualWaypointTransportEvent?65 3:ActualArrivalTransportEvent?65 3:TransportEvent*65 3:EstimatedDepartureTransportEvent?65 3:EstimatedArrivalTransportEvent?65 3:PassengerPerson*33 3:DriverPerson*33 3:ReportingPerson?33 3:CrewMemberPerson*33 3:SecurityOfficerPerson?33 3:MasterPerson?33 3:ShipsSurgeonPerson?33",
+    "sequence 2:EnvironmentalEmissionTypeCode!6 2:ValueMeasure!10 2:Description*7 3:EmissionCalculationMethod*115",
+    "sequence 2:CalculationMethodCode?6 2:FullnessIndicationCode?6 3:MeasurementFromLocation?24 3:MeasurementToLocation?24",
+    "sequence 2:WeekDayCode!6",
+    "sequence 2:ID?2 2:PaidAmount?28 2:ReceivedDate?4 2:PaidDate?4 2:PaidTime?5 2:InstructionID?2",
+    "sequence 2:LineExtensionAmount?28 2:TaxExclusiveAmount?28 2:TaxInclusiveAmount?28 2:AllowanceTotalAmount?28 2:ChargeTotalAmount?28 2:PrepaidAmount?28 2:PayableRoundingAmount?28 2:PayableAmount!28 2:PayableAlternativeAmount?28",
+    "sequence 1:UBLExtensions?0 2:UBLVersionID?2 2:CustomizationID?2 2:ProfileID?2 2:ProfileExecutionID?2 2:ID!2 2:CopyIndicator?3 2:UUID?2 2:IssueDate!4 2:IssueTime?5 2:TaxPointDate?4 2:CreditNoteTypeCode?6 2:Note*7 2:DocumentCurrencyCode?6 2:TaxCurrencyCode?6 2:PricingCurrencyCode?6 2:PaymentCurrencyCode?6 2:PaymentAlternativeCurrencyCode?6 2:AccountingCostCode?6 2:AccountingCost?7 2:LineCountNumeric?8 2:BuyerReference?7 3:InvoicePeriod*9 3:DiscrepancyResponse*120 3:OrderReference?11 3:BillingReference*40 3:DespatchDocumentReference*12 3:ReceiptDocumentReference*12 3:ContractDocumentReference*12 3:AdditionalDocumentReference*12 3:StatementDocumentReference*12 3:OriginatorDocumentReference*12 3:Signature*54 3:AccountingSupplierParty!55 3:AccountingCustomerParty!56 3:PayeeParty?16 3:BuyerCustomerParty?56 3:SellerSupplierParty?55 3:TaxRepresentativeParty?16 3:Delivery*57 3:DeliveryTerms*60 3:PaymentMeans*46 3:PaymentTerms*109 3:TaxExchangeRate?107 3:PricingExchangeRate?107 3:PaymentExchangeRate?107 3:PaymentAlternativeExchangeRate?107 3:AllowanceCharge*42 3:TaxTotal*44 3:LegalMonetaryTotal!118 3:CreditNoteLine+121",
+    "sequence 2:ReferenceID?2 2:ResponseCode?6 2:Description*7 2:EffectiveDate?4 2:EffectiveTime?5 3:Status*66",
+    "sequence 2:ID!2 2:UUID?2 2:Note*7 2:CreditedQuantity?58 2:LineExtensionAmount?28 2:TaxPointDate?4 2:AccountingCostCode?6 2:AccountingCost?7 2:PaymentPurposeCode?6 2:FreeOfChargeIndicator?3 3:InvoicePeriod*9 3:OrderLineReference*84 3:DiscrepancyResponse*120 3:DespatchLineReference*102 3:ReceiptLineReference*102 3:BillingReference*40 3:DocumentReference*12 3:PricingReference?103 3:OriginatorParty?16 3:Delivery*57 3:PaymentTerms*109 3:TaxTotal*44 3:AllowanceCharge*42 3:Item?85 3:Price?105 3:DeliveryTerms*60 3:SubCreditNoteLine*121 3:ItemPriceExtension?110",
+    "sequence 5:ExchangedDocumentContext!123 5:ExchangedDocument!131 5:SupplyChainTradeTransaction!151 5:ValuationBreakdownStatement?221",
+    "sequence 6:SpecifiedTransactionID?124 6:TestIndicator?125 6:BusinessProcessSpecifiedDocumentContextParameter*127 6:BIMSpecifiedDocumentContextParameter*127 6:ScenarioSpecifiedDocumentContextParameter*127 6:ApplicationSpecifiedDocumentContextParameter*127 6:GuidelineSpecifiedDocumentContextParameter*127 6:SubsetSpecifiedDocumentContextParameter*127 6:MessageStandardSpecifiedDocumentContextParameter?127",
+    "token schemeID schemeName schemeAgencyID schemeAgencyName schemeVersionID schemeDataURI schemeURI",
+    "choice 7:IndicatorString!126 7:Indicator!3",
+    "string format",
+    "sequence 6:ID?124 6:Value?7 6:SpecifiedDocumentVersion?128",
+    "sequence 6:ID?124 6:Name?7 6:IssueDateTime?129",
+    "choice 7:DateTimeString!126 7:DateTime!130",
+    "dateTime",
+    "sequence 6:ID!124 6:Name*7 6:TypeCode?132 6:IssueDateTime!129 6:CopyIndicator?125 6:Purpose?7 6:ControlRequirementIndicator?125 6:LanguageID*124 6:PurposeCode?133 6:RevisionDateTime?129 6:VersionID?124 6:GlobalID?124 6:RevisionID?124 6:PreviousRevisionID?124 6:CategoryCode?134 6:IncludedNote*135 6:EffectiveSpecifiedPeriod?136 6:IssuerTradeParty?138",
+    "token listID listAgencyID listVersionID name listURI",
+    "token listID listAgencyID listVersionID listURI",
+    "token listID listAgencyID listAgencyName listName listVersionID name languageID listURI listSchemeURI",
+    "sequence 6:Subject?7 6:ContentCode?134 6:Content*7 6:SubjectCode?134 6:ID?124",
+    "sequence 6:DurationMeasure*137 6:InclusiveIndicator?125 6:Description*7 6:StartDateTime?129 6:EndDateTime?129 6:CompleteDateTime?129 6:OpenIndicator?125 6:SeasonCode?134 6:ID?124 6:Name*7 6:SequenceNumeric?8 6:StartDateFlexibilityCode?134 6:ContinuousIndicator?125 6:PurposeCode?134",
+    "decimal unitCode unitCodeListVersionID",
+    "sequence 6:ID*124 6:GlobalID*124 6:Name?7 6:RoleCode*139 6:Description*7 6:SpecifiedLegalOrganization?140 6:DefinedTradeContact*144 6:PostalTradeAddress?141 6:URIUniversalCommunication*145 6:SpecifiedTaxRegistration*147 6:EndPointURIUniversalCommunication?145 6:LogoAssociatedSpecifiedBinaryFile*149",
+    "token listID listAgencyID listVersionID name",
+    "sequence 6:LegalClassificationCode?134 6:Name?7 6:ID?124 6:TradingBusinessName?7 6:PostalTradeAddress?141 6:AuthorizedLegalRegistration*143",
+    "sequence 6:ID?124 6:PostcodeCode?134 6:PostOfficeBox?7 6:BuildingName?7 6:LineOne?7 6:LineTwo?7 6:LineThree?7 6:LineFour?7 6:LineFive?7 6:StreetName?7 6:CityName?7 6:CitySubDivisionName?7 6:CountryID?142 6:CountryName*7 6:CountrySubDivisionID?124 6:CountrySubDivisionName*7 6:AttentionOf?7 6:CareOf?7 6:BuildingNumber?7 6:DepartmentName?7 6:AdditionalStreetName?7",
+    "token schemeID schemeAgencyID schemeVersionID",
+    "sequence 6:TypeCode?134 6:ID?124",
+    "sequence 6:ID?124 6:PersonName?7 6:DepartmentName?7 6:TypeCode?133 6:JobTitle?7 6:Responsibility?7 6:PersonID*124 6:TelephoneUniversalCommunication?145 6:DirectTelephoneUniversalCommunication?145 6:MobileTelephoneUniversalCommunication?145 6:FaxUniversalCommunication?145 6:EmailURIUniversalCommunication?145 6:TelexUniversalCommunication?145 6:VOIPUniversalCommunication?145 6:InstantMessagingUniversalCommunication?145 6:SpecifiedNote*135 6:SpecifiedContactPerson?146",
+    "sequence 6:URIID?124 6:ChannelCode?133 6:CompleteNumber?7",
+    "sequence 6:GivenName?7 6:MiddleName?7 6:FamilyName?7",
+    "sequence 6:ID?124 6:AssociatedRegisteredTax?148",
+    "sequence 6:TypeCode?134 6:ExemptionReasonCode?134 6:ExemptionReason*7 6:CurrencyCode?134 6:Jurisdiction*7 6:Description*7 6:CustomsDutyIndicator?125",
+    "sequence 6:ID*124 6:Title*7 6:AuthorName*7 6:VersionID?124 6:FileName?7 6:URIID?124 6:MIMECode?134 6:EncodingCode?134 6:CharacterSetCode?134 6:IncludedBinaryObject*150 6:Access*7 6:Description*7 6:SizeMeasure?137 6:AccessAvailabilitySpecifiedPeriod?136",
+    "base64Binary format mimeCode encodingCode characterSetCode uri filename",
+    "sequence 6:IncludedSupplyChainTradeLineItem*152 6:ApplicableHeaderTradeAgreement!208 6:ApplicableHeaderTradeDelivery!210 6:ApplicableHeaderTradeSettlement!211",
+    "sequence 6:DescriptionCode?134 6:AssociatedDocumentLineDocument!153 6:SpecifiedTradeProduct?154 6:SpecifiedLineTradeAgreement?170 6:SpecifiedLineTradeDelivery?184 6:SpecifiedLineTradeSettlement!196 6:IncludedSubordinateTradeLineItem*204",
+    "sequence 6:LineID?124 6:ParentLineID?124 6:LineStatusCode?133 6:LineStatusReasonCode?134 6:IncludedNote*135",
+    "sequence 6:ID?124 6:GlobalID?124 6:SellerAssignedID?124 6:BuyerAssignedID?124 6:ManufacturerAssignedID?124 6:Name*7 6:TradeName?7 6:Description?7 6:TypeCode?134 6:NetWeightMeasure?137 6:GrossWeightMeasure?137 6:ProductGroupID*124 6:EndItemTypeCode*134 6:EndItemName*7 6:AreaDensityMeasure?137 6:UseDescription*7 6:BrandName?7 6:SubBrandName?7 6:DrainedNetWeightMeasure?137 6:VariableMeasureIndicator?125 6:ColourCode?134 6:ColourDescription*7 6:Designation*7 6:FormattedCancellationAnnouncedLaunchDateTime?155 6:FormattedLatestProductDataChangeDateTime?155 6:ApplicableProductCharacteristic*156 6:ApplicableMaterialGoodsCharacteristic*159 6:DesignatedProductClassification*160 6:IndividualTradeProductInstance*161 6:CertificationEvidenceReferenceReferencedDocument*165 6:InspectionReferenceReferencedDocument*165 6:OriginTradeCountry?166 6:LinearSpatialDimension?168 6:MinimumLinearSpatialDimension?168 6:MaximumLinearSpatialDimension?168 6:ManufacturerTradeParty?138 6:PresentationSpecifiedBinaryFile*149 6:MSDSReferenceReferencedDocument?165 6:AdditionalReferenceReferencedDocument*165 6:LegalRightsOwnerTradeParty?138 6:BrandOwnerTradeParty?138 6:IncludedReferencedProduct*169 6:InformationNote*135",
+    "sequence 8:DateTimeString!126",
+    "sequence 6:ID*124 6:TypeCode?134 6:Description*7 6:ValueMeasure?137 6:MeasurementMethodCode?134 6:Value*7 6:ValueCode?134 6:ValueDateTime?129 6:ValueIndicator?125 6:ContentTypeCode?134 6:ValueSpecifiedBinaryFile?149 6:ApplicableProductCharacteristicCondition*157 6:ApplicableReferencedStandard?158",
+    "sequence 6:TypeCode?134 6:Name*7 6:ValueMeasure?137",
+    "sequence 6:ID?124 6:VersionID?124 6:ElementVersionID?124 6:URIID?124 6:PartID?124 6:AgencyID?124",
+    "sequence 6:Description*7 6:TypeCode?134 6:ProportionalConstituentPercent?8 6:AbsolutePresenceWeightMeasure?137 6:AbsolutePresenceVolumeMeasure?137",
+    "sequence 6:SystemID?124 6:SystemName*7 6:ClassCode?134 6:ClassName*7 6:SubClassCode?134 6:ClassProductCharacteristic*156 6:ApplicableReferencedStandard?158",
+    "sequence 6:GlobalSerialID?124 6:BatchID?124 6:KanbanID?124 6:SupplierAssignedSerialID?124 6:BestBeforeDateTime?129 6:ExpiryDateTime?129 6:SellByDateTime?129 6:SerialID*124 6:RegistrationID*124 6:ProductionSupplyChainEvent?162 6:PackagingSupplyChainEvent?162 6:ApplicableMaterialGoodsCharacteristic*159 6:ApplicableProductCharacteristic*156",
+    "sequence 6:ID?124 6:OccurrenceDateTime?129 6:TypeCode?134 6:Description*7 6:DescriptionBinaryObject*150 6:UnitQuantity?58 6:LatestOccurrenceDateTime?129 6:EarliestOccurrenceDateTime?129 6:OccurrenceSpecifiedPeriod?136 6:OccurrenceLogisticsLocation?163",
+    "sequence 6:ID?124 6:Name*7 6:TypeCode?134 6:Description*7 6:PhysicalGeographicalCoordinate?164 6:PostalTradeAddress?141",
+    "sequence 6:AltitudeMeasure?137 6:LatitudeMeasure?137 6:LongitudeMeasure?137 6:SystemID?124",
+    "sequence 6:IssuerAssignedID?124 6:URIID?124 6:StatusCode?139 6:CopyIndicator?125 6:LineID?124 6:TypeCode?132 6:GlobalID?124 6:RevisionID?124 6:Name*7 6:AttachmentBinaryObject*150 6:Information*7 6:ReferenceTypeCode?139 6:SectionName*7 6:PreviousRevisionID*124 6:FormattedIssueDateTime?155 6:EffectiveSpecifiedPeriod?136 6:IssuerTradeParty?138 6:AttachedSpecifiedBinaryFile*149",
+    "sequence 6:ID?142 6:Name*7 6:SubordinateTradeCountrySubDivision*167",
+    "sequence 6:ID?124 6:Name*7",
+    "sequence 6:ValueMeasure?137 6:TypeCode?139 6:Description*7 6:WidthMeasure?137 6:LengthMeasure?137 6:HeightMeasure?137 6:ID?124 6:DiameterMeasure?137",
+    "sequence 6:ID*124 6:GlobalID*124 6:SellerAssignedID?124 6:BuyerAssignedID?124 6:ManufacturerAssignedID*124 6:IndustryAssignedID*124 6:Name*7 6:Description*7 6:RelationshipTypeCode*134 6:UnitQuantity*58",
+    "sequence 6:BuyerReference?7 6:BuyerRequisitionerTradeParty*138 6:ApplicableTradeDeliveryTerms?171 6:SellerOrderReferencedDocument?165 6:BuyerOrderReferencedDocument?165 6:QuotationReferencedDocument?165 6:ContractReferencedDocument?165 6:DemandForecastReferencedDocument?165 6:PromotionalDealReferencedDocument?165 6:AdditionalReferencedDocument*165 6:GrossPriceProductTradePrice?174 6:NetPriceProductTradePrice?174 6:RequisitionerReferencedDocument*165 6:ItemSellerTradeParty?138 6:ItemBuyerTradeParty?138 6:IncludedSpecifiedMarketplace?182 6:UltimateCustomerOrderReferencedDocument*165",
+    "sequence 6:DeliveryTypeCode?172 6:Description*7 6:RelevantTradeLocation?173",
+    "token listID listAgencyID listVersionID",
+    "sequence 6:CountryID?142 6:CountryName?7 6:ID?124 6:Name?7",
+    "sequence 6:TypeCode?172 6:ChargeAmount+175 6:BasisQuantity?58 6:MinimumQuantity?58 6:MaximumQuantity?58 6:ChangeReason*7 6:OrderUnitConversionFactorNumeric?8 6:AppliedTradeAllowanceCharge*176 6:ValiditySpecifiedPeriod?136 6:IncludedTradeTax*177 6:DeliveryTradeLocation*173 6:TradeComparisonReferencePrice*181 6:AssociatedReferencedDocument*165",
+    "decimal currencyID currencyCodeListVersionID",
+    "sequence 6:ChargeIndicator?125 6:ID?124 6:SequenceNumeric?8 6:CalculationPercent?8 6:BasisAmount?175 6:BasisQuantity?58 6:PrepaidIndicator?125 6:ActualAmount*175 6:UnitBasisAmount?175 6:ReasonCode?133 6:Reason?7 6:TypeCode?133 6:CategoryTradeTax*177 6:ActualTradeCurrencyExchange?180",
+    "sequence 6:CalculatedAmount*175 6:TypeCode?133 6:ExemptionReason?7 6:CalculatedRate?8 6:CalculationSequenceNumeric?8 6:BasisQuantity?58 6:BasisAmount*175 6:UnitBasisAmount*175 6:LineTotalBasisAmount*175 6:AllowanceChargeBasisAmount*175 6:CategoryCode?133 6:CurrencyCode?133 6:Jurisdiction*7 6:CustomsDutyIndicator?125 6:ExemptionReasonCode?134 6:TaxBasisAllowanceRate?8 6:TaxPointDate?178 6:Type?7 6:InformationAmount*175 6:CategoryName*7 6:DueDateTypeCode?139 6:RateApplicablePercent?8 6:SpecifiedTradeAccountingAccount*179 6:ServiceSupplyTradeCountry?166 6:BuyerRepayableTaxSpecifiedTradeAccountingAccount?179 6:SellerPayableTaxSpecifiedTradeAccountingAccount?179 6:SellerRefundableTaxSpecifiedTradeAccountingAccount?179 6:BuyerDeductibleTaxSpecifiedTradeAccountingAccount?179 6:BuyerNonDeductibleTaxSpecifiedTradeAccountingAccount?179 6:PlaceApplicableTradeLocation*173",
+    "choice 7:DateString!126 7:Date!4",
+    "sequence 6:ID!124 6:SetTriggerCode?133 6:TypeCode?133 6:AmountTypeCode?133 6:Name?7 6:CostReferenceDimensionPattern?7",
+    "sequence 6:SourceCurrencyCode!133 6:SourceUnitBasisNumeric?8 6:TargetCurrencyCode!133 6:TargetUnitBaseNumeric?8 6:MarketID?124 6:ConversionRate!8 6:ConversionRateDateTime?129 6:AssociatedReferencedDocument*165",
+    "sequence 6:ChargeAmount?175 6:BasisQuantity*58 6:NetPriceIndicator*125 6:ComparisonMethodCode?134",
+    "sequence 6:ID?124 6:Name?7 6:VirtualIndicator?125 6:WebsiteURIID*124 6:SalesMethodCode?134 6:OrderingAvailablePeriod*183",
+    "sequence 6:StartDateTime?129 6:EndDateTime?129 6:Description?7",
+    "sequence 6:RequestedQuantity?58 6:ReceivedQuantity?58 6:BilledQuantity?58 6:ChargeFreeQuantity?58 6:PackageQuantity?58 6:ProductUnitQuantity?58 6:PerPackageUnitQuantity?58 6:NetWeightMeasure?137 6:GrossWeightMeasure?137 6:TheoreticalWeightMeasure?137 6:DespatchedQuantity?58 6:SpecifiedDeliveryAdjustment*185 6:IncludedSupplyChainPackaging*186 6:RelatedSupplyChainConsignment?190 6:ShipToTradeParty?138 6:UltimateShipToTradeParty?138 6:ShipFromTradeParty?138 6:ActualDespatchSupplyChainEvent?162 6:ActualPickUpSupplyChainEvent?162 6:RequestedDeliverySupplyChainEvent?162 6:ActualDeliverySupplyChainEvent?162 6:ActualReceiptSupplyChainEvent?162 6:AdditionalReferencedDocument*165 6:DespatchAdviceReferencedDocument?165 6:ReceivingAdviceReferencedDocument?165 6:DeliveryNoteReferencedDocument?165 6:ConsumptionReportReferencedDocument?165 6:PackingListReferencedDocument?165",
+    "sequence 6:ReasonCode?172 6:Reason*7 6:ActualAmount*175 6:ActualQuantity?58 6:ActualDateTime?129",
+    "sequence 6:TypeCode?139 6:Type?7 6:Description*7 6:ConditionCode?134 6:DisposalMethodCode*134 6:WeightMeasure*137 6:MaximumStackabilityQuantity?58 6:MaximumStackabilityWeightMeasure?137 6:CustomerFacingTotalUnitQuantity?58 6:LayerTotalUnitQuantity?58 6:ContentLayerQuantity?58 6:LinearSpatialDimension?168 6:MinimumLinearSpatialDimension?168 6:MaximumLinearSpatialDimension?168 6:SpecifiedPackagingMarking*187 6:ApplicableMaterialGoodsCharacteristic*159 6:ApplicableDisposalInstructions*188 6:ApplicableReturnableAssetInstructions*189",
+    "sequence 6:TypeCode*133 6:Content*7 6:ContentDateTime?129 6:ContentAmount*175 6:BarcodeTypeCode*134 6:ContentCode*134 6:AutomaticDataCaptureMethodTypeCode*133",
+    "sequence 6:MaterialID?124 6:RecyclingDescriptionCode*134 6:Description*7 6:RecyclingProcedure*7",
+    "sequence 6:MaterialID*124 6:TermsAndConditionsDescription*7 6:TermsAndConditionsDescriptionCode?134 6:DepositValueSpecifiedAmount*175 6:DepositValueValiditySpecifiedPeriod?136",
+    "sequence 6:GrossWeightMeasure*137 6:NetWeightMeasure*137 6:GrossVolumeMeasure*137 6:InsurancePremiumAmount?175 6:AssociatedInvoiceAmount*175 6:TotalChargeAmount?175 6:DeclaredValueForCustomsAmount?175 6:PackageQuantity?58 6:ConsignorTradeParty?138 6:ConsigneeTradeParty?138 6:CarrierTradeParty?138 6:FreightForwarderTradeParty?138 6:DeliveryTradeParty?138 6:CustomsImportAgentTradeParty?138 6:CustomsExportAgentTradeParty?138 6:GroupingCentreTradeParty*138 6:TransportContractReferencedDocument?165 6:AssociatedReferencedDocument*165 6:IncludedSupplyChainConsignmentItem*191 6:UtilizedLogisticsTransportEquipment*193 6:SpecifiedLogisticsTransportMovement*194",
+    "sequence 6:TypeCode?139 6:TypeExtensionCode?139 6:DeclaredValueForCustomsAmount?175 6:DeclaredValueForStatisticsAmount?175 6:InvoiceAmount*175 6:GrossWeightMeasure?137 6:NetWeightMeasure?137 6:TariffQuantity?58 6:NatureIdentificationTransportCargo?192",
+    "sequence 6:TypeCode?139 6:Identification?7 6:OperationalCategoryCode?139 6:StatisticalClassificationCode?139",
+    "sequence 6:ID?124 6:LoadingLengthMeasure?137 6:CategoryCode?139 6:CharacteristicCode?139 6:UsedCapacityCode?139 6:LinearSpatialDimension?168",
+    "sequence 6:StageCode?139 6:ModeCode?139 6:Mode?7 6:UsedLogisticsTransportMeans?195",
+    "sequence 6:TypeCode?139 6:Type?7 6:ID?124 6:Name?7 6:OwnerTradeParty?138",
+    "sequence 6:PaymentReference*7 6:InvoiceIssuerReference?7 6:TotalAdjustmentAmount?175 6:DiscountIndicator?125 6:ApplicableTradeTax*177 6:BillingSpecifiedPeriod?136 6:SpecifiedTradeAllowanceCharge*176 6:SubtotalCalculatedTradeTax*177 6:SpecifiedLogisticsServiceCharge*197 6:SpecifiedTradePaymentTerms*198 6:SpecifiedTradeSettlementLineMonetarySummation?201 6:SpecifiedFinancialAdjustment*202 6:InvoiceReferencedDocument?165 6:AdditionalReferencedDocument*165 6:PayableSpecifiedTradeAccountingAccount*179 6:ReceivableSpecifiedTradeAccountingAccount*179 6:PurchaseSpecifiedTradeAccountingAccount*179 6:SalesSpecifiedTradeAccountingAccount*179 6:SpecifiedTradeSettlementFinancialCard?203",
+    "sequence 6:ID?142 6:Description*7 6:PaymentArrangementCode?134 6:TariffClassCode?139 6:ChargeCategoryCode?134 6:ServiceCategoryCode?134 6:DisbursementAmount*175 6:AppliedAmount*175 6:AllowanceCharge?7 6:PayingPartyRoleCode?139 6:CalculationBasisCode?139 6:CalculationBasis?7 6:TransportPaymentMethodCode?134 6:PaymentPlaceLogisticsLocation?163 6:AppliedFromLogisticsLocation?163 6:AppliedToLogisticsLocation?163 6:AppliedTradeTax*177",
+    "sequence 6:ID?142 6:FromEventCode?172 6:SettlementPeriodMeasure?137 6:Description*7 6:DueDateDateTime?129 6:TypeCode?139 6:InstructionTypeCode?134 6:DirectDebitMandateID*124 6:PartialPaymentPercent?8 6:PaymentMeansID*124 6:PartialPaymentAmount*175 6:ApplicableTradePaymentPenaltyTerms?199 6:ApplicableTradePaymentDiscountTerms?200 6:PayeeTradeParty*138",
+    "sequence 6:BasisDateTime?129 6:BasisPeriodMeasure?137 6:BasisAmount?175 6:CalculationPercent?8 6:ActualPenaltyAmount?175",
+    "sequence 6:BasisDateTime?129 6:BasisPeriodMeasure?137 6:BasisAmount?175 6:CalculationPercent?8 6:ActualDiscountAmount?175",
+    "sequence 6:LineTotalAmount*175 6:ChargeTotalAmount*175 6:AllowanceTotalAmount*175 6:TaxBasisTotalAmount*175 6:TaxTotalAmount*175 6:GrandTotalAmount*175 6:InformationAmount*175 6:TotalAllowanceChargeAmount*175 6:TotalRetailValueInformationAmount*175 6:GrossLineTotalAmount*175 6:NetLineTotalAmount*175 6:NetIncludingTaxesLineTotalAmount*175 6:ProductWeightLossInformationAmount*175",
+    "sequence 6:ReasonCode?134 6:Reason*7 6:ActualAmount*175 6:ActualQuantity?58 6:ActualDateTime?129 6:ClaimRelatedTradeParty?138 6:InvoiceReferenceReferencedDocument?165",
+    "sequence 6:MicrochipIndicator?125 6:ID?124 6:TypeCode?134 6:CardholderName?7 6:ExpiryDate?178 6:VerificationNumeric?8 6:ValidFromDateTime?129 6:CreditLimitAmount*175 6:CreditAvailableAmount*175 6:InterestRatePercent?8 6:IssuingCompanyName?7 6:Description?7",
+    "sequence 6:ID*124 6:SpecifiedReferencedProduct?169 6:ApplicableTradeProduct*154 6:SpecifiedSubordinateLineTradeAgreement?205 6:SpecifiedSubordinateLineTradeDelivery?206 6:SpecifiedSubordinateLineTradeSettlement?207",
+    "sequence 6:SellerOrderReferencedDocument?165 6:BuyerOrderReferencedDocument?165 6:AdditionalReferencedDocument*165 6:GrossPriceProductTradePrice?174 6:NetPriceProductTradePrice?174",
+    "sequence 6:PackageQuantity?58 6:ProductUnitQuantity?58 6:PerPackageUnitQuantity?58 6:IncludedSupplyChainPackaging*186",
+    "sequence 6:ApplicableTradeTax?177",
+    "sequence 6:Reference*7 6:BuyerReference?7 6:SellerTradeParty?138 6:BuyerTradeParty?138 6:SalesAgentTradeParty?138 6:BuyerRequisitionerTradeParty*138 6:BuyerAssignedAccountantTradeParty?138 6:SellerAssignedAccountantTradeParty?138 6:BuyerTaxRepresentativeTradeParty?138 6:SellerTaxRepresentativeTradeParty?138 6:ProductEndUserTradeParty?138 6:ApplicableTradeDeliveryTerms?171 6:SellerOrderReferencedDocument?165 6:BuyerOrderReferencedDocument?165 6:QuotationReferencedDocument?165 6:OrderResponseReferencedDocument?165 6:ContractReferencedDocument?165 6:DemandForecastReferencedDocument?165 6:SupplyInstructionReferencedDocument?165 6:PromotionalDealReferencedDocument?165 6:PriceListReferencedDocument?165 6:AdditionalReferencedDocument*165 6:RequisitionerReferencedDocument*165 6:BuyerAgentTradeParty?138 6:PurchaseConditionsReferencedDocument*165 6:SpecifiedProcuringProject?209 6:UltimateCustomerOrderReferencedDocument*165",
+    "sequence 6:ID!124 6:Description?7 6:Name!7",
+    "sequence 6:RelatedSupplyChainConsignment?190 6:ShipToTradeParty?138 6:UltimateShipToTradeParty?138 6:ShipFromTradeParty?138 6:ActualDespatchSupplyChainEvent?162 6:ActualPickUpSupplyChainEvent?162 6:ActualDeliverySupplyChainEvent?162 6:ActualReceiptSupplyChainEvent?162 6:AdditionalReferencedDocument*165 6:DespatchAdviceReferencedDocument?165 6:ReceivingAdviceReferencedDocument?165 6:DeliveryNoteReferencedDocument?165 6:ConsumptionReportReferencedDocument?165 6:PreviousDeliverySupplyChainEvent*162 6:PackingListReferencedDocument?165",
+    "sequence 6:DuePayableAmount*175 6:CreditorReferenceTypeCode*134 6:CreditorReferenceType*7 6:CreditorReferenceIssuerID*124 6:CreditorReferenceID?124 6:PaymentReference*7 6:TaxCurrencyCode?133 6:InvoiceCurrencyCode?133 6:PaymentCurrencyCode?133 6:InvoiceIssuerReference?7 6:InvoiceDateTime?129 6:NextInvoiceDateTime*129 6:CreditReasonCode?134 6:CreditReason*7 6:InvoicerTradeParty?138 6:InvoiceeTradeParty?138 6:PayeeTradeParty?138 6:PayerTradeParty?138 6:TaxApplicableTradeCurrencyExchange?180 6:InvoiceApplicableTradeCurrencyExchange?180 6:PaymentApplicableTradeCurrencyExchange?180 6:SpecifiedTradeSettlementPaymentMeans*212 6:ApplicableTradeTax*177 6:BillingSpecifiedPeriod?136 6:SpecifiedTradeAllowanceCharge*176 6:SubtotalCalculatedTradeTax*177 6:SpecifiedLogisticsServiceCharge*197 6:SpecifiedTradePaymentTerms*198 6:SpecifiedTradeSettlementHeaderMonetarySummation?219 6:SpecifiedFinancialAdjustment*202 6:InvoiceReferencedDocument?165 6:ProFormaInvoiceReferencedDocument?165 6:LetterOfCreditReferencedDocument?165 6:FactoringAgreementReferencedDocument*165 6:FactoringListReferencedDocument*165 6:PayableSpecifiedTradeAccountingAccount*179 6:ReceivableSpecifiedTradeAccountingAccount*179 6:PurchaseSpecifiedTradeAccountingAccount*179 6:SalesSpecifiedTradeAccountingAccount*179 6:SpecifiedTradeSettlementFinancialCard*203 6:SpecifiedAdvancePayment*220 6:UltimatePayeeTradeParty?138",
+    "sequence 6:PaymentChannelCode?139 6:TypeCode?172 6:GuaranteeMethodCode?172 6:PaymentMethodCode?134 6:Information*7 6:ID*124 6:ApplicableTradeSettlementFinancialCard?203 6:PayerPartyDebtorFinancialAccount?213 6:PayeePartyCreditorFinancialAccount?214 6:PayerSpecifiedDebtorFinancialInstitution?215 6:PayeeSpecifiedCreditorFinancialInstitution?218",
+    "sequence 6:IBANID?124 6:AccountName?7 6:ProprietaryID?124",
+    "sequence 6:IBANID?124 6:AccountName?7 6:ProprietaryID?124",
+    "sequence 6:BICID?124 6:ClearingSystemName?7 6:CHIPSUniversalID?124 6:NewZealandNCCID?124 6:IrishNSCID?124 6:UKSortCodeID?124 6:CHIPSParticipantID?124 6:SwissBCID?124 6:FedwireRoutingNumberID?124 6:PortugueseNCCID?124 6:RussianCentralBankID?124 6:ItalianDomesticID?124 6:AustrianBankleitzahlID?124 6:CanadianPaymentsAssociationID?124 6:SICID?124 6:GermanBankleitzahlID?124 6:SpanishDomesticInterbankingID?124 6:SouthAfricanNCCID?124 6:HongKongBankID?124 6:AustralianBSBID?124 6:IndianFinancialSystemID?124 6:HellenicBankID?124 6:PolishNationalClearingID?124 6:Name?7 6:JapanFinancialInstitutionCommonID?124 6:LocationFinancialInstitutionAddress?216 6:SubDivisionBranchFinancialInstitution?217",
+    "sequence 6:PostcodeCode?134 6:BuildingNumber?7 6:LineOne?7 6:LineTwo?7 6:LineThree?7 6:LineFour?7 6:LineFive?7 6:StreetName?7 6:CityName?7 6:CountrySubDivisionID?124 6:CountryID?124 6:TypeCode?134 6:DepartmentName?7 6:PostOfficeBox?7 6:CityID?124 6:CountrySubDivisionName?7 6:CountryName?7",
+    "sequence 6:ID?124 6:Name?7 6:LocationFinancialInstitutionAddress?216",
+    "sequence 6:BICID?124 6:CHIPSUniversalID?124 6:NewZealandNCCID?124 6:IrishNSCID?124 6:UKSortCodeID?124 6:CHIPSParticipantID?124 6:SwissBCID?124 6:FedwireRoutingNumberID?124 6:PortugueseNCCID?124 6:RussianCentralBankID?124 6:ItalianDomesticID?124 6:AustrianBankleitzahlID?124 6:CanadianPaymentsAssociationID?124 6:SICID?124 6:GermanBankleitzahlID?124 6:SpanishDomesticInterbankingID?124 6:SouthAfricanNCCID?124 6:HongKongBankID?124 6:AustralianBSBID?124 6:IndianFinancialSystemID?124 6:HellenicBankID?124 6:PolishNationalClearingID?124 6:Name?7 6:ClearingSystemName?7 6:JapanFinancialInstitutionCommonID?124 6:LocationFinancialInstitutionAddress?216 6:SubDivisionBranchFinancialInstitution?217",
+    "sequence 6:LineTotalAmount*175 6:ChargeTotalAmount*175 6:AllowanceTotalAmount*175 6:TaxBasisTotalAmount*175 6:TaxTotalAmount*175 6:RoundingAmount*175 6:GrandTotalAmount*175 6:InformationAmount*175 6:TotalPrepaidAmount*175 6:TotalDiscountAmount*175 6:TotalAllowanceChargeAmount*175 6:DuePayableAmount*175 6:RetailValueExcludingTaxInformationAmount*175 6:TotalDepositFeeInformationAmount*175 6:ProductValueExcludingTobaccoTaxInformationAmount*175 6:TotalRetailValueInformationAmount*175 6:GrossLineTotalAmount*175 6:NetLineTotalAmount*175 6:NetIncludingTaxesLineTotalAmount*175",
+    "sequence 6:PaidAmount!175 6:FormattedReceivedDateTime?155 6:IncludedTradeTax*177",
+    "sequence 6:ID!124 6:Name!7 6:Description*7 6:MeasurementMethodID*124 6:CreationDateTime!129 6:DefaultCurrencyCode!133 6:DefaultLanguageCode!134 6:Comment*7 6:TypeCode*134 6:RequestedActionCode*134 6:PriceListID?124 6:ContractualLanguageCode?134 6:ItemGroupedWorkItem*222 6:ItemBasicWorkItem*226 6:TotalCalculatedPrice*223 6:ChangedRecordedStatus*232 6:CreationSpecifiedBinaryFile*149 6:ReaderSpecifiedBinaryFile*149 6:ReferencedSpecifiedBinaryFile*149",
+    "sequence 6:ID!124 6:PrimaryClassificationCode*134 6:AlternativeClassificationCode*134 6:TypeCode*134 6:Comment*7 6:TotalQuantity?58 6:Index?7 6:RequestedActionCode*134 6:PriceListItemID?124 6:ContractualLanguageCode?134 6:TotalCalculatedPrice*223 6:ItemGroupedWorkItem*222 6:ItemBasicWorkItem*226 6:ChangedRecordedStatus*232 6:ActualWorkItemComplexDescription*227 6:ReferencedSpecifiedBinaryFile*149",
+    "sequence 6:TypeCode*134 6:ChargeAmount*175 6:RelatedAppliedAllowanceCharge*224",
+    "sequence 6:ActualAmount?175 6:Description?7 6:ReasonCode?134 6:CalculationPercent?8 6:BasisAmount?175 6:ChargeIndicator!125 6:CategoryAppliedTax?225",
+    "sequence 6:CalculatedAmount?175 6:TypeCode?134 6:CalculatedRate?8 6:BasisAmount?175 6:TaxPointDate?178",
+    "sequence 6:ID!124 6:ReferenceID?124 6:PrimaryClassificationCode*134 6:AlternativeClassificationCode*134 6:TypeCode*134 6:Comment*7 6:TotalQuantity?58 6:TotalQuantityClassificationCode?134 6:IndexValue?8 6:StatusCode*134 6:ReferenceFileBinaryObject*150 6:Index?7 6:RequestedActionCode*134 6:PriceListItemID?124 6:ContractualLanguageCode?134 6:ActualWorkItemComplexDescription*227 6:TotalQuantityWorkItemQuantityAnalysis*230 6:UnitCalculatedPrice*223 6:TotalCalculatedPrice*223 6:SubordinateBasicWorkItem*226 6:ChangedRecordedStatus*232 6:ItemBasicWorkItem*226 6:ReferencedSpecifiedBinaryFile*149",
+    "sequence 6:Abstract*7 6:Content*7 6:ContractualLanguageCode?134 6:RequestingSpecificationQuery*228 6:RespondingSpecificationResponse*229 6:SubsetWorkItemComplexDescription?227",
+    "sequence 6:ID!124 6:TypeCode?134 6:Content!7 6:ContractualLanguageCode?134",
+    "sequence 6:ID!124 6:QueryID?124 6:TypeCode?134 6:Content!7 6:ContractualLanguageCode?134",
+    "sequence 6:ID!124 6:ActualQuantity?58 6:Description?7 6:ActualQuantityPercent?8 6:StatusCode?134 6:TypeCode?134 6:PrimaryClassificationCode*134 6:AlternativeClassificationCode*134 6:ContractualLanguageCode?134 6:ActualQuantityWorkItemDimension*231 6:BreakdownWorkItemQuantityAnalysis*230 6:ChangedRecordedStatus*232",
+    "sequence 6:ID?124 6:ValueMeasure!137 6:Description?7 6:TypeCode!134 6:ContractualLanguageCode?134 6:ComponentWorkItemDimension*231",
+    "sequence 6:ConditionCode!134 6:ChangerName?7 6:ChangedDateTime!129"
+];
+
+;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/schema.js
+// Compact validation for the UBL 2.1 and CII D16B content models selected
+// by XRechnung 3.0 and Peppol BIS Billing 3. Does not validate UBL extension payloads, xsi:type,
+// attribute values, or all datatype facets. Never resolves external schemas.
+
+const cache = new Map();
+const ns = new Map(namespaces.map((uri, i) => [uri, i]));
+const key = (e) => ns.get(e.namespace) + ":" + e.local;
+function shape(id) {
+    const existing = cache.get(id);
+    if (existing)
+        return existing;
+    const [kind = "", ...args] = records[id].split(" ");
+    const entry = { kind, children: new Map(), required: [], attrs: new Map() };
+    // Each generated sequence member uses a namespace index, a local name,
+    // then ! (one), ? (optional), + (one or more), or * (zero or more).
+    if (kind === "sequence" || kind === "choice") {
+        for (const arg of args) {
+            const [, qname, symbol, type] = /^(\d+:\w+)([!?+*])(\d+)$/.exec(arg);
+            const field = { name: qname.split(":")[1], index: entry.children.size,
+                type: Number(type), repeat: symbol === "+" || symbol === "*",
+                required: symbol === "!" || symbol === "+" };
+            entry.children.set(qname, field);
+            if (field.required)
+                entry.required.push(field);
         }
-        return subtotal;
-    });
-    const taxAmount = sumAmounts(subtotals.map((subtotal) => subtotal.taxAmount));
-    const taxInclusiveAmount = sumAmounts([taxExclusiveAmount, taxAmount]);
-    const paidAmount = typeof inv.paidAmount === "number" && Number.isFinite(inv.paidAmount)
-        ? round2(inv.paidAmount)
-        : 0;
-    const roundingAmount = typeof inv.roundingAmount === "number" && Number.isFinite(inv.roundingAmount)
-        ? round2(inv.roundingAmount)
-        : 0;
-    const payableAmount = sumAmounts([
-        taxInclusiveAmount,
-        -paidAmount,
-        roundingAmount,
-    ]);
-    return {
-        lineNetAmounts,
-        lineExtensionAmount,
-        allowanceTotalAmount,
-        chargeTotalAmount,
-        taxExclusiveAmount,
-        taxAmount,
-        taxInclusiveAmount,
-        paidAmount,
-        roundingAmount,
-        payableAmount,
-        subtotals,
-    };
-}
-
-;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/cii-order.js
-// Selected D16B RAM sequences from CrossIndustryInvoice_ReusableAggregateBusinessInformationEntity_100pD16B.xsd.
-// Order and upper bounds only. Unknown parents are deliberately left to a full XSD validator.
-
-const sequences = new Map();
-function sequence(parents, fields) {
-    const entries = new Map(fields
-        .split(" ")
-        .map((key, index) => [key.replace(/[*]$/, ""), { index, repeat: key.endsWith("*") }]));
-    for (const parent of parents.split(" "))
-        sequences.set(parent, entries);
-}
-sequence("SpecifiedTradeProduct", "ID GlobalID SellerAssignedID BuyerAssignedID ManufacturerAssignedID Name* TradeName Description TypeCode NetWeightMeasure GrossWeightMeasure ProductGroupID* EndItemTypeCode* EndItemName* AreaDensityMeasure UseDescription* BrandName SubBrandName DrainedNetWeightMeasure VariableMeasureIndicator ColourCode ColourDescription* Designation* FormattedCancellationAnnouncedLaunchDateTime FormattedLatestProductDataChangeDateTime ApplicableProductCharacteristic* ApplicableMaterialGoodsCharacteristic* DesignatedProductClassification* IndividualTradeProductInstance* CertificationEvidenceReferenceReferencedDocument* InspectionReferenceReferencedDocument* OriginTradeCountry LinearSpatialDimension MinimumLinearSpatialDimension MaximumLinearSpatialDimension ManufacturerTradeParty PresentationSpecifiedBinaryFile* MSDSReferenceReferencedDocument AdditionalReferenceReferencedDocument* LegalRightsOwnerTradeParty BrandOwnerTradeParty IncludedReferencedProduct* InformationNote*");
-sequence("SpecifiedTradePaymentTerms", "ID FromEventCode SettlementPeriodMeasure Description* DueDateDateTime TypeCode InstructionTypeCode DirectDebitMandateID* PartialPaymentPercent PaymentMeansID* PartialPaymentAmount* ApplicableTradePaymentPenaltyTerms ApplicableTradePaymentDiscountTerms PayeeTradeParty*");
-sequence("ApplicableTradeTax", "CalculatedAmount* TypeCode ExemptionReason CalculatedRate CalculationSequenceNumeric BasisQuantity BasisAmount* UnitBasisAmount* LineTotalBasisAmount* AllowanceChargeBasisAmount* CategoryCode CurrencyCode Jurisdiction* CustomsDutyIndicator ExemptionReasonCode TaxBasisAllowanceRate TaxPointDate Type InformationAmount* CategoryName* DueDateTypeCode RateApplicablePercent SpecifiedTradeAccountingAccount* ServiceSupplyTradeCountry BuyerRepayableTaxSpecifiedTradeAccountingAccount SellerPayableTaxSpecifiedTradeAccountingAccount SellerRefundableTaxSpecifiedTradeAccountingAccount BuyerDeductibleTaxSpecifiedTradeAccountingAccount BuyerNonDeductibleTaxSpecifiedTradeAccountingAccount PlaceApplicableTradeLocation*");
-sequence("BuyerTradeParty SellerTradeParty", "ID* GlobalID* Name RoleCode* Description* SpecifiedLegalOrganization DefinedTradeContact* PostalTradeAddress URIUniversalCommunication* SpecifiedTaxRegistration* EndPointURIUniversalCommunication LogoAssociatedSpecifiedBinaryFile*");
-sequence("SpecifiedTradeSettlementPaymentMeans", "PaymentChannelCode TypeCode GuaranteeMethodCode PaymentMethodCode Information* ID* ApplicableTradeSettlementFinancialCard PayerPartyDebtorFinancialAccount PayeePartyCreditorFinancialAccount PayerSpecifiedDebtorFinancialInstitution PayeeSpecifiedCreditorFinancialInstitution");
-sequence("GuidelineSpecifiedDocumentContextParameter BusinessProcessSpecifiedDocumentContextParameter", "ID Value SpecifiedDocumentVersion");
-sequence("ApplicableHeaderTradeSettlement", "DuePayableAmount* CreditorReferenceTypeCode* CreditorReferenceType* CreditorReferenceIssuerID* CreditorReferenceID PaymentReference* TaxCurrencyCode InvoiceCurrencyCode PaymentCurrencyCode InvoiceIssuerReference InvoiceDateTime NextInvoiceDateTime* CreditReasonCode CreditReason* InvoicerTradeParty InvoiceeTradeParty PayeeTradeParty PayerTradeParty TaxApplicableTradeCurrencyExchange InvoiceApplicableTradeCurrencyExchange PaymentApplicableTradeCurrencyExchange SpecifiedTradeSettlementPaymentMeans* ApplicableTradeTax* BillingSpecifiedPeriod SpecifiedTradeAllowanceCharge* SubtotalCalculatedTradeTax* SpecifiedLogisticsServiceCharge* SpecifiedTradePaymentTerms* SpecifiedTradeSettlementHeaderMonetarySummation SpecifiedFinancialAdjustment* InvoiceReferencedDocument ProFormaInvoiceReferencedDocument LetterOfCreditReferencedDocument FactoringAgreementReferencedDocument* FactoringListReferencedDocument* PayableSpecifiedTradeAccountingAccount* ReceivableSpecifiedTradeAccountingAccount* PurchaseSpecifiedTradeAccountingAccount* SalesSpecifiedTradeAccountingAccount* SpecifiedTradeSettlementFinancialCard* SpecifiedAdvancePayment* UltimatePayeeTradeParty");
-sequence("SpecifiedLineTradeSettlement", "PaymentReference* InvoiceIssuerReference TotalAdjustmentAmount DiscountIndicator ApplicableTradeTax* BillingSpecifiedPeriod SpecifiedTradeAllowanceCharge* SubtotalCalculatedTradeTax* SpecifiedLogisticsServiceCharge* SpecifiedTradePaymentTerms* SpecifiedTradeSettlementLineMonetarySummation SpecifiedFinancialAdjustment* InvoiceReferencedDocument AdditionalReferencedDocument* PayableSpecifiedTradeAccountingAccount* ReceivableSpecifiedTradeAccountingAccount* PurchaseSpecifiedTradeAccountingAccount* SalesSpecifiedTradeAccountingAccount* SpecifiedTradeSettlementFinancialCard");
-sequence("ApplicableHeaderTradeDelivery", "RelatedSupplyChainConsignment ShipToTradeParty UltimateShipToTradeParty ShipFromTradeParty ActualDespatchSupplyChainEvent ActualPickUpSupplyChainEvent ActualDeliverySupplyChainEvent ActualReceiptSupplyChainEvent AdditionalReferencedDocument* DespatchAdviceReferencedDocument ReceivingAdviceReferencedDocument DeliveryNoteReferencedDocument ConsumptionReportReferencedDocument PreviousDeliverySupplyChainEvent* PackingListReferencedDocument");
-function sequenceError(parent) {
-    const fields = sequences.get(parent.local);
-    if (!fields)
-        return;
-    let previous = -1;
-    for (const child of parent.children) {
-        const field = fields.get(child.local);
-        if (!field ||
-            child.namespace !== CII_NAMESPACES.ram ||
-            field.index < previous ||
-            (field.index === previous && !field.repeat))
-            return child;
-        previous = field.index;
     }
+    else {
+        for (const a of args)
+            entry.attrs.set(a.replace(/^!/, ""), a.startsWith("!"));
+    }
+    cache.set(id, entry);
+    return entry;
+}
+function validDate(day) {
+    const parts = /^-?([0-9]{4,})-([0-9]{2})-([0-9]{2})$/.exec(day);
+    if (!parts || (parts[1].length > 4 && parts[1].startsWith("0")) || parts[1] === "0000")
+        return false;
+    const y = Number(parts[1].slice(-4)), m = Number(parts[2]), d = Number(parts[3]);
+    const leap = y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0);
+    return d > 0 && d <= ([0, 31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][m] ?? 0);
+}
+function validTime(t) {
+    return /^(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?$/.test(t) || /^24:00:00(?:\.0+)?$/.test(t);
+}
+function validValue(kind, raw) {
+    if (kind === "string" || kind === "token" || kind === "normalizedString")
+        return true;
+    // XML Schema collapses only space, tab, LF and CR. JavaScript trim()
+    // also hides nonbreaking spaces and BOMs copied from a spreadsheet.
+    let start = 0, end = raw.length;
+    while (start < end && /[ \r\n\t]/.test(raw[start]))
+        start++;
+    while (end > start && /[ \r\n\t]/.test(raw[end - 1]))
+        end--;
+    const t = raw.slice(start, end);
+    if (kind === "decimal")
+        return /^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)$/.test(t);
+    if (kind === "boolean")
+        return ["true", "false", "0", "1"].includes(t);
+    if (kind === "base64Binary") {
+        // Avoid an unbounded repeated regex group on multi-megabyte attachments.
+        const data = t.replace(/[ \r\n\t]/g, "");
+        return data.length % 4 === 0 && /^[A-Za-z0-9+/]*={0,2}$/.test(data) &&
+            (!data.endsWith("=") || /(?:[AQgw]==|[AEIMQUYcgkosw048]=)$/.test(data));
+    }
+    const value = t.replace(/(?:Z|[+-](?:(?:0\d|1[0-3]):[0-5]\d|14:00))$/, "");
+    if (kind === "date")
+        return validDate(value);
+    if (kind === "time")
+        return validTime(value);
+    if (kind === "dateTime") {
+        const at = value.indexOf("T");
+        return at > 0 && validDate(value.slice(0, at)) && validTime(value.slice(at + 1));
+    }
+    return true;
+}
+const formats = {
+    boolean: "true or false", decimal: "a decimal number such as 12.50", date: "a calendar date such as 2026-12-31",
+    time: "a time such as 09:30:00", dateTime: "a date and time such as 2026-12-31T09:30:00", base64Binary: "base64 data",
+};
+// Stop at the first shape mismatch. Later diagnostics can depend on the
+// missing parent or field. Business rules run independently on the model.
+function schemaError(root, container) {
+    const rule = root.local === "CrossIndustryInvoice" ? "ATW-XSD-CII-SEQUENCE" : "ATW-XSD-UBL-STRUCTURE";
+    function fail(node, message, fix, exact = true) {
+        const { line, column, path } = node;
+        return { rule, field: "document", severity: "fatal", message, fix, docsUrl: `https://attestwire.com/rules/${rule}`,
+            location: { line, column, path, exact, ...(container ? { attachment: container } : {}) } };
+    }
+    function visit(node, id) {
+        if (!id)
+            return; // Opaque UBL extension. Its position is still checked.
+        const { kind, children, required, attrs } = shape(id);
+        const tag = node.local;
+        for (const a of node.attributes) {
+            if (a.qname === "xmlns" || a.namespace === "http://www.w3.org/2000/xmlns/" ||
+                a.namespace === "http://www.w3.org/2001/XMLSchema-instance" &&
+                    ["schemaLocation", "noNamespaceSchemaLocation", "type"].includes(a.local))
+                continue;
+            if (a.namespace || !attrs.has(a.local))
+                return fail(node, `An attribute on ${tag} is outside the XML schema.`, `Check the attributes on ${tag} at line ${node.line}. Remove unsupported attributes from the export template.`);
+        }
+        for (const [name, mandatory] of attrs) {
+            if (mandatory && !node.attributes.some(a => !a.namespace && a.local === name))
+                return fail(node, `${tag} needs a ${name} attribute.`, `Add ${name} to the ${tag} start tag in your export template. Export and check again.`, false);
+        }
+        if (kind !== "sequence" && kind !== "choice") {
+            if (node.children.length || !validValue(kind, node.text))
+                return fail(node, `${tag} has an invalid XML value.`, `Use ${formats[kind] ?? "text"} in ${tag} without child elements.`);
+            return;
+        }
+        if (/[^ \r\n\t]/.test(node.text))
+            return fail(node, `${tag} requires child elements.`, `Move the text in ${tag} into the correct child element.`);
+        if (kind === "choice" && node.children.length !== 1)
+            return fail(node, `${tag} needs exactly one child element.`, `Use one of ${required.map(r => r.name).join(" or ")} in ${tag}.`);
+        let last = -1;
+        const seen = new Set();
+        for (const child of node.children) {
+            const field = children.get(key(child));
+            if (!field)
+                return fail(child, `This element is outside the XML schema for ${tag}.`, `Check the element name, namespace and parent at line ${child.line}. Export and check again.`);
+            if (seen.has(field) && !field.repeat)
+                return fail(child, `${tag} allows only one ${field.name}.`, `Check the repeated ${field.name} at line ${child.line}. Keep the correct value and export again.`);
+            if (field.index < last)
+                return fail(child, `${field.name} is out of order in ${tag}.`, `Move ${field.name} to its schema position in ${tag}. Export and check again.`);
+            last = field.index;
+            seen.add(field);
+            const error = visit(child, field.type);
+            if (error)
+                return error;
+        }
+        if (kind === "sequence")
+            for (const field of required)
+                if (!seen.has(field))
+                    return fail(node, `${tag} needs a ${field.name} element.`, `Add ${field.name} inside ${tag} in the export template. Export and check again.`, false);
+    }
+    return visit(root, roots[key(root)] ?? 0);
 }
 
 ;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/rule-kit.js
@@ -70794,7 +72265,7 @@ const DOCS = "https://attestwire.com/rules";
  * documented. Findings carrying an `ATW-` rule id are ours, not the
  * regulator's.
  */
-const LIMITS_DOCS = "https://github.com/attestwire/en16931#not-implemented-yet";
+const rule_kit_LIMITS_DOCS = "https://github.com/attestwire/en16931#not-implemented-yet";
 const XRECHNUNG_PROFILES = new Set(["xrechnung-ubl", "xrechnung-cii"]);
 const isXRechnung = (inv) => XRECHNUNG_PROFILES.has(inv.profile);
 // KoSIT XRechnung Schematron v2.6.0, common.sch. Match the entire BT-24.
@@ -70927,7 +72398,11 @@ const isIsoDate = (value) => {
 const documentAllowanceCharges = (inv) => {
     const out = [];
     const push = (entries, isCharge) => {
-        for (const [index, entry] of (entries ?? []).entries()) {
+        // representableRules reports malformed lists as ATW-INPUT-TYPE. The
+        // shared cache is built before the guarded rules run.
+        if (!Array.isArray(entries))
+            return;
+        for (const [index, entry] of entries.entries()) {
             if (!entry)
                 continue;
             const position = out.length + 1;
@@ -70986,7 +72461,22 @@ const allowanceChargesOf = (inv, ctx) => ctx?.allowanceCharges ?? documentAllowa
 const usesCategoryAnywhere = (inv, cat, ctx) => usesCategory(inv, cat) ||
     allowanceChargesOf(inv, ctx).some((t) => t.entry.vatCategory === cat);
 /** BT-31 or BT-32 — either satisfies the "seller is tax-identified" family. */
-const sellerTaxIdentified = (seller) => !blank(seller.vatId) || !blank(seller.taxRegistrationId);
+function sellerTaxIdentified(seller, ctx) {
+    if (!blank(seller.vatId) || !blank(seller.taxRegistrationId))
+        return true;
+    // UBL BT-32 permits a local registration scheme other than FC. Its ID
+    // counts for the presence check but cannot establish VAT registration.
+    // Leave unfamiliar schemes unmapped so a re-export cannot relabel them.
+    const root = ctx?.document?.root;
+    if (!root || (root.local !== "Invoice" && root.local !== "CreditNote"))
+        return false;
+    const cac = "urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2";
+    const cbc = "urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2";
+    const supplier = root.children.find(e => e.namespace === cac && e.local === "AccountingSupplierParty");
+    const party = supplier?.children.find(e => e.namespace === cac && e.local === "Party");
+    return party?.children.some(e => e.namespace === cac && e.local === "PartyTaxScheme" &&
+        e.children.some(id => id.namespace === cbc && id.local === "CompanyID" && !blank(id.text))) ?? false;
+}
 /**
  * Count the decimal places a caller's number actually carries.
  *
@@ -71042,10 +72532,24 @@ const VAT_TOLERANCE = 1;
  * value and compares it with Σ exactly. The two part only where BT-116 is
  * exactly 1.00 from Σ and the difference lands on the double Σ is read as:
  * KoSIT accepts a UBL BT-116 of 17.13 on a line of 16.13, which this rejects
- * (2026-10-03, not yet matched). The other `-08` rules compare exactly
+ * before applying withinUblBaseTolerance below. Other `-08` rules compare exactly
  * (`EXACT_08` in rules.ts).
  */
 const withinSignedTolerance = (actual, expected) => actual - VAT_TOLERANCE < expected && actual + VAT_TOLERANCE > expected;
+/**
+ * BR-S-08 (also AF/AG) in UBL subtracts one in double precision, then
+ * casts each bound to a decimal before comparing to the exact sum of
+ * cents. Only a one-unit gap needs that distinction. For cent amounts
+ * the nearest nonzero gap between a double and the true decimal is
+ * greater than 10^-20, so 28 fractional digits distinguish both sides.
+ */
+function withinUblBaseTolerance(actual, expected) {
+    if (Math.abs(round2(actual - expected)) !== 1 || Math.abs(actual) > 1e12)
+        return withinSignedTolerance(actual, expected);
+    const cents = BigInt(Math.round(expected * 100)) * 10n ** 26n;
+    const bound = (n) => BigInt(n.toFixed(28).replace(".", ""));
+    return bound(actual - 1) < cents && bound(actual + 1) > cents;
+}
 /**
  * An amount in hundredths, as the decimal it was written as: 32.01 is 3201,
  * where `32.01 * 100` is 3200.9999999999995. The `toPrecision(15)` step is
@@ -71086,7 +72590,2596 @@ const withinAbsoluteTolerance = (actual, expected, bounds = "exclusive") => {
         : magnitude - band < target && magnitude + band > target;
 };
 
+;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/line-arithmetic.js
+// Keep the source precision until the final comparison. The inclusive R120
+// boundary is a decimal 0.02, even for a line whose price has more decimals.
+
+
+
+const line_arithmetic_CBC = "urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2";
+const line_arithmetic_CAC = "urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2";
+const { ram, rsm } = CII_NAMESPACES;
+// Scale every operand to the same power of 10, including at least cents.
+// Cap untrusted decimal sizes before constructing integers. XML syntax and
+// range rules diagnose invalid or oversized operands separately.
+function scaled(values) {
+    let digits = 2;
+    for (const value of values) {
+        if (value.length > 100 || !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(value))
+            return;
+        const point = value.indexOf(".");
+        if (point >= 0)
+            digits = Math.max(digits, value.length - point - 1);
+    }
+    const units = values.map(value => {
+        const [whole, part = ""] = value.split(".");
+        return BigInt(whole + part.padEnd(digits, "0"));
+    });
+    return { units, digits, cents: 10n ** BigInt(digits - 2) };
+}
+function sourceLines(root) {
+    if (!root)
+        return [];
+    if (root.namespace === rsm) {
+        const transaction = firstChild(root, rsm, "SupplyChainTradeTransaction");
+        return transaction ? childrenNamed(transaction, ram, "IncludedSupplyChainTradeLineItem") : [];
+    }
+    return childrenNamed(root, line_arithmetic_CAC, root.local === "CreditNote" ? "CreditNoteLine" : "InvoiceLine");
+}
+const child = (node, ns, name) => node && firstChild(node, ns, name);
+const line_arithmetic_text = (node, ns, name) => child(node, ns, name)?.text.trim();
+// Report a rounded reference only after comparing the unrounded product.
+// The tolerance test must never depend on how feedback is displayed.
+function line_arithmetic_roundedRatio(a, b) {
+    const n = a < 0n ? -a : a;
+    const d = b < 0n ? -b : b;
+    return (a < 0n !== b < 0n ? -1n : 1n) * ((2n * n + d) / (2n * d));
+}
+// R040 compares the unrounded percentage product. KoSIT widens its
+// HUF tolerance, while OpenPeppol 3.0.21 uses two hundredths throughout.
+function adjustmentMatches(amount, base, percent, hufXr, report) {
+    const amounts = scaled([amount, base, percent]);
+    if (!amounts)
+        return;
+    const [a, b, p] = amounts.units;
+    const scale = 100n * amounts.cents;
+    const diff = 100n * a * scale - b * p;
+    const matches = (diff < 0n ? -diff : diff) <= (hufXr ? 50n : 2n) * scale * scale;
+    if (!matches && a % amounts.cents === 0n) {
+        report?.({ actual: a / amounts.cents, expected: line_arithmetic_roundedRatio(b * p, scale * scale), digits: 2 });
+    }
+    return matches;
+}
+// JSON preflight uses the decimals the generators emit. Avoid throwing
+// for invalid operands, whose own rules supply the relevant diagnostics.
+function rendered(n, format) {
+    return Number.isFinite(n) && Math.abs(n) < 1e21 ? format(n) : String(n);
+}
+function priceMatches(net, gross, discount, source, report) {
+    const cii = source?.namespace === ram;
+    const group = child(source, cii ? ram : line_arithmetic_CAC, cii ? "SpecifiedLineTradeAgreement" : "Price");
+    const netGroup = cii ? child(group, ram, "NetPriceProductTradePrice") : group;
+    const grossGroup = child(group, cii ? ram : line_arithmetic_CAC, cii ? "GrossPriceProductTradePrice" : "AllowanceCharge");
+    const allowance = cii ? child(grossGroup, ram, "AppliedTradeAllowanceCharge") : grossGroup;
+    const amounts = scaled([
+        line_arithmetic_text(netGroup, cii ? ram : line_arithmetic_CBC, cii ? "ChargeAmount" : "PriceAmount") ?? rendered(net, totals_formatPrice),
+        line_arithmetic_text(grossGroup, cii ? ram : line_arithmetic_CBC, cii ? "ChargeAmount" : "BaseAmount") ?? rendered(gross, totals_formatPrice),
+        line_arithmetic_text(allowance, cii ? ram : line_arithmetic_CBC, cii ? "ActualAmount" : "Amount") ?? rendered(discount, totals_formatPrice),
+    ]);
+    if (!amounts)
+        return;
+    const [n, g, d] = amounts.units;
+    if (n !== g - d)
+        report?.({ actual: n, expected: g - d, digits: amounts.digits });
+    return n === g - d;
+}
+function lineMatches(line, stated, hufXr, source, report) {
+    const cii = source?.namespace === ram;
+    const settlement = cii ? child(source, ram, "SpecifiedLineTradeSettlement") : source;
+    const monetary = cii ? child(settlement, ram, "SpecifiedTradeSettlementLineMonetarySummation") : source;
+    const price = cii ? child(child(source, ram, "SpecifiedLineTradeAgreement"), ram, "NetPriceProductTradePrice")
+        : child(source, line_arithmetic_CAC, "Price");
+    const quantity = cii ? line_arithmetic_text(child(source, ram, "SpecifiedLineTradeDelivery"), ram, "BilledQuantity")
+        : line_arithmetic_text(source, line_arithmetic_CBC, source?.local === "CreditNoteLine" ? "CreditedQuantity" : "InvoicedQuantity");
+    const charges = line.charges ?? [], allowances = line.allowances ?? [];
+    const amount = (n) => source ? String(n) : rendered(n, totals_formatAmount);
+    const values = scaled([
+        line_arithmetic_text(monetary, cii ? ram : line_arithmetic_CBC, cii ? "LineTotalAmount" : "LineExtensionAmount") ?? rendered(stated, totals_formatAmount),
+        quantity ?? rendered(line.quantity ?? 1, totals_formatQuantity),
+        line_arithmetic_text(price, cii ? ram : line_arithmetic_CBC, cii ? "ChargeAmount" : "PriceAmount") ?? rendered(line.unitPrice ?? 0, totals_formatPrice),
+        line_arithmetic_text(price, cii ? ram : line_arithmetic_CBC, cii ? "BasisQuantity" : "BaseQuantity") ?? rendered(line.baseQuantity ?? 1, totals_formatQuantity),
+        ...charges.map(entry => amount(entry?.amount ?? 0)),
+        ...allowances.map(entry => amount(entry?.amount ?? 0)),
+    ]);
+    if (!values)
+        return;
+    const [total, qty, unit, basis, ...adjustments] = values.units;
+    const { cents } = values;
+    // XPath round() rounds halfway values toward positive infinity. Round
+    // each group sum once, never the price, product or final difference.
+    const sum = (entries) => {
+        const value = entries.reduce((a, b) => a + b, 0n);
+        const rest = ((value % cents) + cents) % cents;
+        return value - rest + (2n * rest >= cents ? cents : 0n);
+    };
+    const base = basis || 100n * cents;
+    const difference = (total - sum(adjustments.slice(0, charges.length)) + sum(adjustments.slice(charges.length))) * base - qty * unit;
+    const abs = (n) => n < 0n ? -n : n;
+    const matches = abs(difference) <= abs(base) * cents * (hufXr ? 50n : 2n);
+    if (!matches && basis > 0n && total % cents === 0n && line.quantity != null && line.unitPrice != null) {
+        report?.({ actual: total / cents, expected: line_arithmetic_roundedRatio(total * base - difference, base * cents), digits: 2 });
+    }
+    return matches;
+}
+
+;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/codelists/currency.js
+/**
+ * GENERATED FILE — do not edit by hand.
+ *
+ * Source:  ConnectingEurope/eInvoicing-EN16931
+ *          ubl/schematron/codelist/EN16931-UBL-codes.sch
+ * Ref:     validation-1.3.16
+ * Lists:   BR-CL-04 (ISO 4217 alpha-3)
+ * Emitted: 2026-08-10 by scripts/build-codelists.mjs
+ *
+ * This is the same artefact the KoSIT validator evaluates, so a BR-CL finding
+ * here and a BR-CL finding from KoSIT are drawn from one source of truth.
+ * Regenerate with: node scripts/build-codelists.mjs
+ */
+/**
+ * ISO 4217 alphabetic currency codes, as admitted by BR-CL-03/BR-CL-04.
+ *
+ * Includes the fund codes (BOV, CHE, CHW, CLF, COU, MXV, USN, UYI, …) and
+ * the metals (XAU, XAG, XPD, XPT) — the schematron admits the whole list,
+ * so we do too rather than second-guessing which are plausible on an
+ * invoice.
+ *
+ * 178 codes.
+ */
+const CURRENCY_CODES = Object.freeze([
+    "AED", "AFN", "ALL", "AMD", "AOA", "ARS", "AUD", "AWG", "AZN", "BAM",
+    "BBD", "BDT", "BHD", "BIF", "BMD", "BND", "BOB", "BOV", "BRL", "BSD",
+    "BTN", "BWP", "BYN", "BZD", "CAD", "CDF", "CHE", "CHF", "CHW", "CLF",
+    "CLP", "CNH", "CNY", "COP", "COU", "CRC", "CUP", "CVE", "CZK", "DJF",
+    "DKK", "DOP", "DZD", "EGP", "ERN", "ETB", "EUR", "FJD", "FKP", "GBP",
+    "GEL", "GHS", "GIP", "GMD", "GNF", "GTQ", "GYD", "HKD", "HNL", "HTG",
+    "HUF", "IDR", "ILS", "INR", "IQD", "IRR", "ISK", "JMD", "JOD", "JPY",
+    "KES", "KGS", "KHR", "KMF", "KPW", "KRW", "KWD", "KYD", "KZT", "LAK",
+    "LBP", "LKR", "LRD", "LSL", "LYD", "MAD", "MDL", "MGA", "MKD", "MMK",
+    "MNT", "MOP", "MRU", "MUR", "MVR", "MWK", "MXN", "MXV", "MYR", "MZN",
+    "NAD", "NGN", "NIO", "NOK", "NPR", "NZD", "OMR", "PAB", "PEN", "PGK",
+    "PHP", "PKR", "PLN", "PYG", "QAR", "RON", "RSD", "RUB", "RWF", "SAR",
+    "SBD", "SCR", "SDG", "SEK", "SGD", "SHP", "SLE", "SOS", "SRD", "SSP",
+    "STD", "SVC", "SYP", "SZL", "THB", "TJS", "TMT", "TND", "TOP", "TRY",
+    "TTD", "TWD", "TZS", "UAH", "UGX", "USD", "USN", "UYI", "UYU", "UYW",
+    "UZS", "VES", "VED", "VND", "VUV", "WST", "XAF", "XAG", "XAU", "XBA",
+    "XBB", "XBC", "XBD", "XCD", "XCG", "XDR", "XOF", "XPD", "XPF", "XPT",
+    "XSU", "XTS", "XUA", "XXX", "YER", "ZAR", "ZMW", "ZWG",
+]);
+/** Membership lookup for {@link CURRENCY_CODES}. */
+const CURRENCY_CODES_SET = new Set(CURRENCY_CODES);
+
+;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/codelists/charge-reason.js
+/**
+ * GENERATED FILE — do not edit by hand.
+ *
+ * Source:  ConnectingEurope/eInvoicing-EN16931
+ *          ubl/schematron/codelist/EN16931-UBL-codes.sch
+ * Ref:     validation-1.3.16
+ * Lists:   BR-CL-20 (UNCL 7161)
+ * Emitted: 2026-08-10 by scripts/build-codelists.mjs
+ *
+ * This is the same artefact the KoSIT validator evaluates, so a BR-CL finding
+ * here and a BR-CL finding from KoSIT are drawn from one source of truth.
+ * Regenerate with: node scripts/build-codelists.mjs
+ */
+/**
+ * Charge reason codes (BT-105 document level, BT-145 line level), admitted
+ * by BR-CL-20.
+ *
+ * Far larger than the allowance list, because a charge can be almost any
+ * service added to a supply. Frequently wanted: `FC` freight service,
+ * `PC` packing, `IN` insurance, `ABK` miscellaneous, `SH` handling.
+ *
+ * 178 codes.
+ */
+const CHARGE_REASON_CODES = Object.freeze([
+    "AA", "AAA", "AAC", "AAD", "AAE", "AAF", "AAH", "AAI", "AAS", "AAT", "AAV",
+    "AAY", "AAZ", "ABA", "ABB", "ABC", "ABD", "ABF", "ABK", "ABL", "ABN",
+    "ABR", "ABS", "ABT", "ABU", "ACF", "ACG", "ACH", "ACI", "ACJ", "ACK",
+    "ACL", "ACM", "ACS", "ADC", "ADE", "ADJ", "ADK", "ADL", "ADM", "ADN",
+    "ADO", "ADP", "ADQ", "ADR", "ADT", "ADW", "ADY", "ADZ", "AEA", "AEB",
+    "AEC", "AED", "AEF", "AEH", "AEI", "AEJ", "AEK", "AEL", "AEM", "AEN",
+    "AEO", "AEP", "AES", "AET", "AEU", "AEV", "AEW", "AEX", "AEY", "AEZ", "AJ",
+    "AU", "CA", "CAB", "CAD", "CAE", "CAF", "CAI", "CAJ", "CAK", "CAL", "CAM",
+    "CAN", "CAO", "CAP", "CAQ", "CAR", "CAS", "CAT", "CAU", "CAV", "CAW",
+    "CAX", "CAY", "CAZ", "CD", "CG", "CS", "CT", "DAB", "DAD", "DAC", "DAF",
+    "DAG", "DAH", "DAI", "DAJ", "DAK", "DAL", "DAM", "DAN", "DAO", "DAP",
+    "DAQ", "DL", "EG", "EP", "ER", "FAA", "FAB", "FAC", "FC", "FH", "FI",
+    "GAA", "HAA", "HD", "HH", "IAA", "IAB", "ID", "IF", "IR", "IS", "KO", "L1",
+    "LA", "LAA", "LAB", "LF", "MAE", "MI", "ML", "NAA", "OA", "PA", "PAA",
+    "PC", "PL", "PRV", "RAB", "RAC", "RAD", "RAF", "RE", "RF", "RH", "RV",
+    "SA", "SAA", "SAD", "SAE", "SAI", "SG", "SH", "SM", "SU", "TAB", "TAC",
+    "TT", "TV", "V1", "V2", "WH", "XAA", "YY", "ZZZ",
+]);
+/** Membership lookup for {@link CHARGE_REASON_CODES}. */
+const CHARGE_REASON_CODES_SET = new Set(CHARGE_REASON_CODES);
+
+;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/codelists/allowance-reason.js
+/**
+ * GENERATED FILE — do not edit by hand.
+ *
+ * Source:  ConnectingEurope/eInvoicing-EN16931
+ *          ubl/schematron/codelist/EN16931-UBL-codes.sch
+ * Ref:     validation-1.3.16
+ * Lists:   BR-CL-19 (UNCL 5189)
+ * Emitted: 2026-08-10 by scripts/build-codelists.mjs
+ *
+ * This is the same artefact the KoSIT validator evaluates, so a BR-CL finding
+ * here and a BR-CL finding from KoSIT are drawn from one source of truth.
+ * Regenerate with: node scripts/build-codelists.mjs
+ */
+/**
+ * Allowance reason codes (BT-98 document level, BT-140 line level),
+ * admitted by BR-CL-19.
+ *
+ * Nineteen codes, and none of them is a free-text escape hatch: if none
+ * fits, omit the code and give the reason as text (BT-97 / BT-139)
+ * instead. BR-33 / BR-42 are satisfied by either.
+ *
+ * The list is *not* interchangeable with the charge list
+ * (`CHARGE_REASON_CODES`, UNCL 7161): they overlap on codes that mean
+ * different things, so an allowance carrying a charge reason code fails
+ * BR-CL-19 and vice versa.
+ *
+ * 19 codes.
+ */
+const ALLOWANCE_REASON_CODES = Object.freeze([
+    "41", "42", "60", "62", "63", "64", "65", "66", "67", "68", "70", "71",
+    "88", "95", "100", "102", "103", "104", "105",
+]);
+/** Membership lookup for {@link ALLOWANCE_REASON_CODES}. */
+const ALLOWANCE_REASON_CODES_SET = new Set(ALLOWANCE_REASON_CODES);
+
+;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/source-rules.js
+
+/**
+ * Constraints whose proof is in the XML, not in a normalized InvoiceInput.
+ * Reference: EN16931 UBL/CII syntax bindings and XRechnung 3.0.2 Schematron.
+ * Inspect each element in its own context. In particular, a valid first
+ * payment, invoice line or allowance cannot vouch for later siblings.
+ */
+
+
+
+
+
+const source_rules_CBC = "urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2";
+const source_rules_CAC = "urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2";
+const { ram: source_rules_ram, udt, rsm: source_rules_rsm } = CII_NAMESPACES;
+const one = (n, ns, name) => n && firstChild(n, ns, name);
+const value = (n, ns, name) => one(n, ns, name)?.text.trim();
+const isTransfer = (code) => code === "30" || code === "58";
+const isLine = (n) => n.namespace === source_rules_CAC && (n.local === "InvoiceLine" || n.local === "CreditNoteLine");
+// XPath compares VAT groups using xs:decimal. A binary float can merge
+// distinct rates, even when both lie within the usual 0–100 range.
+function sourceVatRates(inv, root) {
+    const rates = new Map();
+    const cii = root.namespace === source_rules_rsm;
+    const record = (item, rate, tax) => {
+        if (!item || rate === undefined)
+            return;
+        const raw = cii ? value(tax, source_rules_ram, "RateApplicablePercent") : value(tax, source_rules_CBC, "Percent");
+        if (!raw || Number(raw) !== rate)
+            return;
+        const match = /^([+-]?)(\d*)(?:\.(\d*))?$/.exec(raw);
+        if (!match || !(match[2] || match[3]))
+            return;
+        const whole = match[2].replace(/^0+/, "") || "0";
+        const fraction = match[3] ?? "";
+        let end = fraction.length;
+        while (end && fraction[end - 1] === "0")
+            end--;
+        const sign = match[1] === "-" && (whole !== "0" || end) ? "-" : "";
+        rates.set(item, sign + whole + (end ? "." + fraction.slice(0, end) : ""));
+    };
+    const lines = sourceLines(root);
+    if (lines.length === inv.lines.length)
+        lines.forEach((node, i) => {
+            const line = inv.lines[i];
+            record(line, line?.vatRate, cii
+                ? one(one(node, source_rules_ram, "SpecifiedLineTradeSettlement"), source_rules_ram, "ApplicableTradeTax")
+                : one(one(node, source_rules_CAC, "Item"), source_rules_CAC, "ClassifiedTaxCategory"));
+        });
+    const header = cii ? one(one(root, source_rules_rsm, "SupplyChainTradeTransaction"), source_rules_ram, "ApplicableHeaderTradeSettlement") : root;
+    if (!header)
+        return rates;
+    const taxes = cii ? childrenNamed(header, source_rules_ram, "ApplicableTradeTax")
+        : childrenNamed(header, source_rules_CAC, "TaxTotal").flatMap(n => childrenNamed(n, source_rules_CAC, "TaxSubtotal"));
+    const stated = inv.declaredTotals?.subtotals;
+    if (stated && taxes.length === stated.length)
+        taxes.forEach((node, i) => record(stated[i], stated[i]?.rate, cii ? node : one(node, source_rules_CAC, "TaxCategory")));
+    let charges = 0, allowances = 0;
+    for (const node of childrenNamed(header, cii ? source_rules_ram : source_rules_CAC, cii ? "SpecifiedTradeAllowanceCharge" : "AllowanceCharge")) {
+        const flag = cii ? value(one(node, source_rules_ram, "ChargeIndicator"), udt, "Indicator") : value(node, source_rules_CBC, "ChargeIndicator");
+        const entry = flag === "true" || flag === "1" ? inv.charges?.[charges++] : inv.allowances?.[allowances++];
+        record(entry, entry?.vatRate, cii ? one(node, source_rules_ram, "CategoryTradeTax") : one(node, source_rules_CAC, "TaxCategory"));
+    }
+    return rates;
+}
+function adjustment(n, line, cii, huf, fail, currency) {
+    const ns = cii ? source_rules_ram : source_rules_CBC;
+    const amount = value(n, ns, cii ? "ActualAmount" : "Amount");
+    const base = value(n, ns, cii ? "BasisAmount" : "BaseAmount");
+    const rate = value(n, ns, cii ? "CalculationPercent" : "MultiplierFactorNumeric");
+    const flag = cii ? value(one(n, source_rules_ram, "ChargeIndicator"), udt, "Indicator") : value(n, source_rules_CBC, "ChargeIndicator");
+    const charge = flag === "true" || flag === "1";
+    const scope = line ? "line" : "invoice";
+    const name = charge ? "charge" : "allowance";
+    const field = line ? charge ? "BG-28" : "BG-27" : charge ? "BG-21" : "BG-20";
+    // CII checks presence on the actual group in document-rules, including plain EN 16931.
+    if (!cii && !amount)
+        fail(line ? charge ? "BR-43" : "BR-41" : charge ? "BR-36" : "BR-31", field, `The ${scope} ${name} on XML line ${n.line} has no amount.`, "Enter the adjustment amount in the source invoice and export it again.");
+    if (rate && !base)
+        fail("PEPPOL-EN16931-R041", field, `The ${scope} ${name} on XML line ${n.line} gives a percentage without a base amount.`, "Enter the amount the percentage applies to, or omit the percentage for a flat amount.");
+    if (base && !rate)
+        fail("PEPPOL-EN16931-R042", field, `The ${scope} ${name} on XML line ${n.line} gives a base amount without a percentage.`, "Enter the percentage, or omit the base for a flat amount.");
+    let pair;
+    if (base && rate && !adjustmentMatches(amount ?? "0", base, rate, huf, value => { pair = value; })) {
+        const bt = line ? charge ? "BT-141" : "BT-136" : charge ? "BT-99" : "BT-92";
+        fail("PEPPOL-EN16931-R040", field, `The ${scope} ${name} on XML line ${n.line} does not match its percentage and base amount.`, "Check the base and rate in the source invoice. Recalculate the adjustment as base × percentage ÷ 100 before exporting.", n, amount ? compareAmounts(currency, bt, pair).correction : undefined);
+    }
+    if (line)
+        return;
+    const category = cii ? one(n, source_rules_ram, "CategoryTradeTax") : one(n, source_rules_CAC, "TaxCategory");
+    const scheme = cii ? value(category, source_rules_ram, "TypeCode") : value(one(category, source_rules_CAC, "TaxScheme"), source_rules_CBC, "ID");
+    const id = value(category, ns, cii ? "CategoryCode" : "ID");
+    if (!id || scheme?.toUpperCase() !== "VAT")
+        fail(charge ? "BR-37" : "BR-32", field, `The invoice ${name} on XML line ${n.line} has no VAT category under the VAT scheme.`, "Set the tax type to VAT and include the applicable category code.");
+    const percent = value(category, ns, cii ? "RateApplicablePercent" : "Percent");
+    if (id === "E" && (!percent || Number(percent) !== 0))
+        fail(charge ? "BR-E-07" : "BR-E-06", field, `The exempt ${name} on XML line ${n.line} needs an explicit zero rate.`, "Confirm the exemption, then export the VAT rate as zero.");
+}
+function totals(n, cii, fail) {
+    const changes = childrenNamed(n, cii ? source_rules_ram : source_rules_CAC, cii ? "SpecifiedTradeAllowanceCharge" : "AllowanceCharge");
+    const total = one(n, cii ? source_rules_ram : source_rules_CAC, cii ? "SpecifiedTradeSettlementHeaderMonetarySummation" : "LegalMonetaryTotal");
+    let allowances = false, charges = false;
+    for (const change of changes) {
+        const flag = cii ? value(one(change, source_rules_ram, "ChargeIndicator"), udt, "Indicator") : value(change, source_rules_CBC, "ChargeIndicator");
+        if (flag === "true" || flag === "1")
+            charges = true;
+        if (flag === "false" || flag === "0")
+            allowances = true;
+    }
+    if (allowances && !one(total, cii ? source_rules_ram : source_rules_CBC, "AllowanceTotalAmount"))
+        fail("BR-CO-11", "BT-107", "The invoice lists allowances but omits their total.", "Export the sum of all document allowances in AllowanceTotalAmount.");
+    if (charges && !one(total, cii ? source_rules_ram : source_rules_CBC, "ChargeTotalAmount"))
+        fail("BR-CO-12", "BT-108", "The invoice lists charges but omits their total.", "Export the sum of all document charges in ChargeTotalAmount.");
+}
+// BIS Billing 3.0.21 R051 names a closed set of UBL amounts. In particular,
+// TaxAmount on the second TaxTotal is expressed in the accounting currency.
+const invoiceAmounts = new Set([
+    "Amount", "BaseAmount", "PriceAmount", "TaxableAmount", "LineExtensionAmount",
+    "TaxExclusiveAmount", "TaxInclusiveAmount", "AllowanceTotalAmount", "ChargeTotalAmount",
+    "PrepaidAmount", "PayableRoundingAmount", "PayableAmount",
+]);
+// BR-CL-03/04 are core rules. Apply them even outside the network profiles.
+// UBL permits an accounting-currency TaxAmount. Only membership matters here.
+// CII applies BR-CL-03 to TaxTotalAmount when currencyID is present.
+function currencyCodeRule(node, cii, fail) {
+    if (node.namespace !== (cii ? source_rules_ram : source_rules_CBC))
+        return;
+    const header = node.local === (cii ? "InvoiceCurrencyCode" : "DocumentCurrencyCode");
+    if (!header && (cii ? node.local !== "TaxTotalAmount" :
+        node.local !== "TaxAmount" && !invoiceAmounts.has(node.local)))
+        return;
+    const code = header ? node.text : attr(node, "currencyID");
+    if (cii && code === undefined)
+        return;
+    // XPath normalize-space only recognises XML whitespace.
+    if (code && /^[ \t\r\n]*[A-Z]{3}[ \t\r\n]*$/.test(code) && CURRENCY_CODES_SET.has(code.trim()))
+        return;
+    fail(header ? "BR-CL-04" : "BR-CL-03", "BT-5", `The buyer cannot identify the currency on XML line ${node.line}. ${header ? node.local : "currencyID"} needs a listed ISO 4217 code.`, "Check the currency of the amount. Use its three-letter code in upper case, such as EUR for euros.", node);
+}
+function taxCurrencies(root, cii, xr, fail) {
+    const tx = one(root, source_rules_rsm, "SupplyChainTradeTransaction");
+    const settlement = cii ? one(tx, source_rules_ram, "ApplicableHeaderTradeSettlement") : root;
+    if (!settlement)
+        return;
+    const currency = value(settlement, cii ? source_rules_ram : source_rules_CBC, cii ? "InvoiceCurrencyCode" : "DocumentCurrencyCode");
+    const accounting = value(settlement, cii ? source_rules_ram : source_rules_CBC, "TaxCurrencyCode");
+    const totals = cii
+        ? childrenNamed(settlement, source_rules_ram, "SpecifiedTradeSettlementHeaderMonetarySummation")
+            .flatMap(s => childrenNamed(s, source_rules_ram, "TaxTotalAmount"))
+        : childrenNamed(root, source_rules_CAC, "TaxTotal");
+    const taxAmounts = cii ? totals : totals.flatMap(t => childrenNamed(t, source_rules_CBC, "TaxAmount"));
+    // An absent currencyID satisfies neither XPath equality nor inequality.
+    const primary = cii ? totals.filter(t => currency && attr(t, "currencyID") === currency)
+        : totals.filter(t => one(t, source_rules_CAC, "TaxSubtotal"));
+    const secondary = cii ? totals.filter(t => attr(t, "currencyID") !== undefined && attr(t, "currencyID") !== currency)
+        : totals.filter(t => !one(t, source_rules_CAC, "TaxSubtotal"));
+    // XRechnung permits an omitted CII invoice-currency VAT total.
+    if (primary.length > 1 || (!primary.length && !(cii && xr)))
+        fail("PEPPOL-EN16931-R053", "BT-110", cii ? "The VAT totals do not identify a single amount in the invoice currency."
+            : "The invoice needs one VAT total with a breakdown.", cii ? "Check the VAT amount. Set currencyID to the invoice currency on just one TaxTotalAmount."
+            : "Put all VAT subtotals in one TaxTotal group. Keep any accounting currency total separate.", primary[1] ?? totals[0]);
+    if (secondary.length !== (accounting !== undefined ? 1 : 0))
+        fail("PEPPOL-EN16931-R054", "BT-111", "The number of accounting currency VAT totals does not match the invoice settings.", accounting !== undefined ? "Include one additional VAT total in the accounting currency."
+            : "Remove the additional VAT total or specify its accounting currency in TaxCurrencyCode.", secondary[1] ?? secondary[0]);
+    if (accounting === undefined || (cii && xr && !primary.length))
+        return;
+    const amounts = (code) => taxAmounts
+        .filter(t => code && attr(t, "currencyID") === code)
+        .map(t => Number(t.text));
+    const invoice = amounts(currency), converted = amounts(accounting);
+    // CII treats zero as nonnegative. In UBL zero can match either sign.
+    const negative = (x) => cii ? x < 0 : x <= 0;
+    const nonnegative = (x) => x >= 0;
+    if (!(invoice.some(negative) && converted.some(negative)) &&
+        !(invoice.some(nonnegative) && converted.some(nonnegative)))
+        fail("PEPPOL-EN16931-R055", ["BT-110", "BT-111"], "The two VAT totals are missing a matching currency or have incompatible signs.", "Check both currencyID values against the invoice and accounting currencies. Keep the sign when converting VAT.", secondary[0] ?? primary[0]);
+}
+function reasonCodes(node, cii, fail) {
+    const flag = cii ? value(one(node, source_rules_ram, "ChargeIndicator"), udt, "Indicator")
+        : value(node, source_rules_CBC, "ChargeIndicator");
+    if (flag !== "true" && flag !== "false")
+        return;
+    const charge = flag === "true";
+    const list = charge ? CHARGE_REASON_CODES_SET : ALLOWANCE_REASON_CODES_SET;
+    for (const code of childrenNamed(node, cii ? source_rules_ram : source_rules_CBC, cii ? "ReasonCode" : "AllowanceChargeReasonCode")) {
+        if (list.has(code.text.trim()))
+            continue;
+        const message = `The ${charge ? "charge" : "discount"} reason code on XML line ${code.line} is blank or unsupported.`;
+        const fix = `Use a ${charge ? "UNCL 7161 charge" : "UNCL 5189 discount"} code. If no code fits, remove the code and describe the reason in words.`;
+        // The normalized model drops empty strings, including a supplied blank code.
+        if (!code.text.trim())
+            fail(charge ? "BR-CL-20" : "BR-CL-19", [], message, fix, code);
+        fail(charge ? "PEPPOL-EN16931-CL003" : "PEPPOL-EN16931-CL002", [], message, fix, code);
+    }
+}
+// Compare the XML groups directly. InvoiceInput carries only the first
+// instruction, so its account cannot satisfy another transfer on this invoice.
+function paymentGroups(root, xr, domestic, fail) {
+    const cii = root.namespace === source_rules_rsm;
+    const header = cii
+        ? one(one(root, source_rules_rsm, "SupplyChainTradeTransaction"), source_rules_ram, "ApplicableHeaderTradeSettlement")
+        : root;
+    if (!header)
+        return;
+    const groups = cii ? childrenNamed(header, source_rules_ram, "SpecifiedTradeSettlementPaymentMeans")
+        : childrenNamed(header, source_rules_CAC, "PaymentMeans");
+    if (domestic && !groups.length)
+        fail("DE-R-001", "BG-16", "This German domestic invoice has no payment instructions.", "Check the agreed payment method and add a PaymentMeans group to the export.", header);
+    const mandates = !cii && (domestic || xr) ? groups.flatMap(g => childrenNamed(g, source_rules_CAC, "PaymentMandate")) : [];
+    if (mandates.length) {
+        const seller = one(one(root, source_rules_CAC, "AccountingSupplierParty"), source_rules_CAC, "Party");
+        const creditor = [seller, one(root, source_rules_CAC, "PayeeParty")].some(party => party &&
+            childrenNamed(party, source_rules_CAC, "PartyIdentification").some(id => childrenNamed(id, source_rules_CBC, "ID").some(n => attr(n, "schemeID") === "SEPA")));
+        if (!creditor)
+            fail(xr ? "BR-DE-30" : "DE-R-030", "BT-90", "The debit mandate has no SEPA creditor identifier.", "Confirm the creditor identifier and add it to the seller or payee PartyIdentification with schemeID SEPA.", mandates[0]);
+        if (!mandates.some(m => one(one(m, source_rules_CAC, "PayerFinancialAccount"), source_rules_CBC, "ID")))
+            fail(xr ? "BR-DE-31" : "DE-R-031", "BT-91", "The debit mandate does not identify the account to debit.", "Check the signed mandate and add the payer account ID to PaymentMandate/PayerFinancialAccount.", mandates[0]);
+    }
+    const terms = cii ? childrenNamed(header, source_rules_ram, "SpecifiedTradePaymentTerms") : [];
+    const mandateID = terms.some(t => one(t, source_rules_ram, "DirectDebitMandateID"));
+    const creditorID = cii && !!one(header, source_rules_ram, "CreditorReferenceID");
+    const debitHeader = mandateID || creditorID;
+    if (cii && xr) {
+        // XRechnung evaluates the three parts of the debit group across the
+        // settlement. A creditor or payer ID on its own is also incomplete.
+        const payerID = groups.some(g => one(one(g, source_rules_ram, "PayerPartyDebtorFinancialAccount"), source_rules_ram, "IBANID"));
+        if (debitHeader || payerID) {
+            if (!creditorID || !(mandateID || payerID))
+                fail("BR-DE-30", "BT-90", "The debit details do not link a creditor to a mandate or payer account.", "Verify the mandate, creditor identifier and payer account. Include CreditorReferenceID in the settlement.", header);
+            if (!payerID || !debitHeader)
+                fail("BR-DE-31", "BT-91", "The debit details do not link a payer account to a mandate or creditor.", "Check the signed mandate. Include the payer IBAN in PayerPartyDebtorFinancialAccount and confirm the creditor.", header);
+        }
+    }
+    if (cii) {
+        const duplicate = childrenNamed(header, source_rules_ram, "PaymentReference")[1];
+        if (duplicate)
+            fail("CII-SR-469", "BT-83", "The buyer needs one payment reference to match the transfer. The invoice lists more than one.", "Check the agreed reference and keep at most one PaymentReference in ApplicableHeaderTradeSettlement.", duplicate);
+    }
+    let means, info;
+    for (const [index, group] of groups.entries()) {
+        const code = cii ? value(group, source_rules_ram, "TypeCode") : value(group, source_rules_CBC, "PaymentMeansCode");
+        const transfer = isTransfer(code);
+        const account = cii ? one(group, source_rules_ram, "PayeePartyCreditorFinancialAccount") : one(group, source_rules_CAC, "PayeeFinancialAccount");
+        if (cii) {
+            if (!code)
+                fail("BR-49", "BT-81", "The payment instructions lack a payment method.", "Select the payment method and export its TypeCode.", group);
+            if (code && means && code !== means)
+                fail("CII-SR-467", "BT-81", "The payment instructions specify different methods.", "Use the same payment means code for each account.", group);
+            means ??= code;
+            for (const entry of childrenNamed(group, source_rules_ram, "Information")) {
+                // XPath normalize-space uses XML whitespace only.
+                const detail = entry.text.replace(/[ \t\r\n]+/g, " ").replace(/^ | $/g, "");
+                info ??= detail;
+                if (detail !== info) {
+                    fail("CII-SR-468", "BT-82", "The payment instructions describe different methods.", "Use the same payment method description for each account.", entry);
+                    break;
+                }
+            }
+            const iban = one(account, source_rules_ram, "IBANID"), local = one(account, source_rules_ram, "ProprietaryID");
+            if (transfer && account && !iban && !local)
+                fail("BR-61", "BT-84", "This credit transfer account has no payee identifier.", "Check the payee account and include its IBANID or ProprietaryID.", account);
+            if (transfer && !iban && !local)
+                fail("CII-SR-470", "BT-84", "This transfer does not identify the account that should receive payment.", "Verify the payee account and include IBANID or ProprietaryID in this instruction’s PayeePartyCreditorFinancialAccount.", group);
+            if (transfer && account && !iban?.text.trim() && !local?.text.trim())
+                fail("BR-50", "BT-84", "The credit transfer account has no identifier.", "Use the payee’s IBAN or local account ID.", account);
+        }
+        else {
+            const duplicate = childrenNamed(group, source_rules_CBC, "PaymentID")[1];
+            if (duplicate)
+                fail("UBL-SR-26", "BT-83", "This payment instruction lists more than one reference. The buyer needs a single reference to match the payment.", "Check the payment instructions and keep at most one PaymentID in each PaymentMeans group. Export again.", duplicate);
+            if (transfer && !one(account, source_rules_CBC, "ID"))
+                fail("BR-61", "BT-84", "This credit transfer has no payee account number.", "Verify the payee account and enter its ID for this transfer.", group);
+            if (transfer && account && !value(account, source_rules_CBC, "ID"))
+                fail("BR-50", "BT-84", "The credit transfer account has no identifier.", "Verify the payee account and include its ID in PayeeFinancialAccount.", account);
+        }
+        const mandate = cii ? mandateID : !!one(one(group, source_rules_CAC, "PaymentMandate"), source_rules_CBC, "ID");
+        if ((xr || index) && (code === "49" || code === "59") && !mandate)
+            fail("PEPPOL-EN16931-R061", "BT-89", "The buyer cannot match this direct debit to a mandate.", "Verify the mandate reference and include it in the payment instructions.", group);
+        // The XRechnung and German domestic rules test the XML groups
+        // themselves, even when a required child of a group is absent.
+        if (!domestic && !xr)
+            continue;
+        const card = cii ? one(group, source_rules_ram, "ApplicableTradeSettlementFinancialCard") : one(group, source_rules_CAC, "CardAccount");
+        const debit = cii ? debitHeader || one(one(group, source_rules_ram, "PayerPartyDebtorFinancialAccount"), source_rules_ram, "IBANID")
+            : one(group, source_rules_CAC, "PaymentMandate");
+        const conflict = "Check the agreed payment method. Remove unrelated payment details from this instruction.";
+        if (transfer) {
+            if (!account)
+                fail(xr ? "BR-DE-23-a" : "DE-R-023-1", "BG-17", "The credit transfer has no receiving account.", "Verify the account with the payee and include it in this transfer.", group);
+            if (card || debit)
+                fail(xr ? "BR-DE-23-b" : "DE-R-023-2", "BT-81", "The transfer instruction also includes card or debit details.", conflict, group);
+        }
+        else if (code === "48" || code === "54" || code === "55") {
+            if (!card)
+                fail(xr ? "BR-DE-24-a" : "DE-R-024-1", "BG-18", "The selected card payment has no card details.", "Check the payment method. For card payments include the masked card details.", group);
+            if (account || debit)
+                fail(xr ? "BR-DE-24-b" : "DE-R-024-2", "BT-81", "The card instruction also includes transfer or debit details.", conflict, group);
+        }
+        else if (code === "59") {
+            if (!debit)
+                fail(xr ? "BR-DE-25-a" : "DE-R-025-1", "BG-19", "The direct debit has no mandate details.", "Confirm the signed mandate and include its details with this debit.", group);
+            if (account || card || (cii && (one(group, source_rules_ram, "PayeeSpecifiedCreditorFinancialInstitution") ||
+                one(group, source_rules_ram, "PayerSpecifiedDebtorFinancialInstitution"))))
+                fail(xr ? "BR-DE-25-b" : "DE-R-025-2", "BT-81", "The debit instruction also includes transfer or card details.", conflict, group);
+        }
+    }
+}
+// Peppol BIS 3.0.21 gates Italy by supplierCountry. Unlike the Dutch
+// checks, a VAT prefix can take priority over the seller's postal country.
+function italianSellerFields(inv, root, syntax, fail) {
+    const country = (s) => typeof s === "string" ? trimXmlSpace(s).toUpperCase() : "";
+    const prefix = (s) => typeof s === "string" ? s.slice(0, 2) : "";
+    function registration(id, node) {
+        if (!/^[A-Z0-9]{11,16}$/.test(trimXmlSpace(id)))
+            fail("IT-R-001", "BT-32", "The Italian seller’s tax registration number has an unexpected format.", "Confirm the number with the seller. Use 11 to 16 uppercase letters or digits without spaces.", node);
+    }
+    function address(street, city, postal, node) {
+        if (!street)
+            fail("IT-R-002", "BT-35", "Peppol requires the Italian seller’s street address.", "Add the street and building number to the first line of the seller’s address.", node);
+        if (!city)
+            fail("IT-R-003", "BT-37", "Peppol requires the Italian seller’s city.", "Add the city to the seller’s postal address and export the invoice again.", node);
+        if (!postal)
+            fail("IT-R-004", "BT-38", "Peppol requires the Italian seller’s postcode.", "Confirm the postcode with the seller and add it to the seller’s postal address.", node);
+    }
+    if (!root) {
+        const seller = inv.seller;
+        if (!seller)
+            return;
+        const location = seller.address;
+        const postal = location?.countryCode;
+        const ubl = prefix(seller.vatId) || prefix(inv.taxRepresentative?.vatId) || postal;
+        // CII emits VA, while this release's match explicitly asks for VAT.
+        // Without a target syntax, require agreement between both bindings.
+        if (syntax !== "cii" && country(ubl) !== "IT")
+            return;
+        if (syntax !== "ubl" && country(postal) !== "IT")
+            return;
+        if (typeof seller.taxRegistrationId === "string" && seller.taxRegistrationId)
+            registration(seller.taxRegistrationId);
+        address(location?.line1 != null, location?.city != null, syntax === "cii" ? !!location?.postalCode : location?.postalCode != null);
+        return;
+    }
+    const cii = root.namespace === source_rules_rsm;
+    const agreement = one(one(root, source_rules_rsm, "SupplyChainTradeTransaction"), source_rules_ram, "ApplicableHeaderTradeAgreement");
+    const seller = cii ? one(agreement, source_rules_ram, "SellerTradeParty") : one(one(root, source_rules_CAC, "AccountingSupplierParty"), source_rules_CAC, "Party");
+    if (!seller)
+        return;
+    const representative = cii ? one(agreement, source_rules_ram, "SellerTaxRepresentativeTradeParty") : one(root, source_rules_CAC, "TaxRepresentativeParty");
+    const groups = (party) => cii ? childrenNamed(party, source_rules_ram, "SpecifiedTaxRegistration") : childrenNamed(party, source_rules_CAC, "PartyTaxScheme");
+    const taxID = (group) => cii ? one(group, source_rules_ram, "ID") : one(group, source_rules_CBC, "CompanyID");
+    const scheme = (group) => {
+        const id = taxID(group);
+        return cii ? id && attr(id, "schemeID") : one(one(group, source_rules_CAC, "TaxScheme"), source_rules_CBC, "ID")?.text;
+    };
+    const vat = (party) => {
+        const group = party && groups(party).find(g => scheme(g) === "VAT");
+        return group ? prefix(taxID(group)?.text) : "";
+    };
+    const locations = cii ? childrenNamed(seller, source_rules_ram, "PostalTradeAddress") : childrenNamed(seller, source_rules_CAC, "PostalAddress");
+    const postal = cii ? one(locations[0], source_rules_ram, "CountryID") : one(one(locations[0], source_rules_CAC, "Country"), source_rules_CBC, "IdentificationCode");
+    if (country(vat(seller) || vat(representative) || postal?.text) !== "IT")
+        return;
+    for (const group of groups(seller)) {
+        const id = taxID(group);
+        const code = trimXmlSpace(scheme(group) ?? "");
+        if (cii ? !id || code === "FC" : code !== "VAT")
+            registration(id?.text ?? "", id ?? group);
+    }
+    // The assertions check element presence. Empty UBL elements have their
+    // own R008 diagnostic. A second address line cannot supply BT-35.
+    const has = (ubl, other) => locations.some(a => cii ? one(a, source_rules_ram, other) : one(a, source_rules_CBC, ubl));
+    address(has("StreetName", "LineOne"), has("CityName", "CityName"), has("PostalZone", "PostcodeCode"), locations[0] ?? seller);
+}
+// Both Peppol bindings use the seller's postal country here, regardless of
+// the VAT ID prefix or the buyer's address. The identifier itself is optional.
+function dutchSellerFields(inv, root, fail) {
+    const country = inv.seller?.address?.countryCode;
+    if (typeof country !== "string" || !/^[ \t\r\n]*NL[ \t\r\n]*$/i.test(country))
+        return;
+    function legal(id, scheme, node) {
+        if (!/[^ \t\r\n]/.test(id) || !/(?:^| )(?:0106|0190)(?: |$)/.test(scheme ?? ""))
+            fail("NL-R-003", "BT-30", "Peppol cannot identify the Dutch seller from this legal registration.", "Enter the seller’s KVK number with scheme 0106 or OIN with scheme 0190. Confirm the number and scheme with the seller before exporting again.", node);
+    }
+    function missingOrder(node) {
+        fail("NL-R-009", ["BT-13", "BT-132"], "The buyer cannot match this order line without the purchase order number.", "Add the buyer’s purchase order number to the invoice header. A buyer reference alone does not identify the order.", node);
+    }
+    if (!root) {
+        const seller = inv.seller;
+        if (seller.legalRegistrationId)
+            legal(seller.legalRegistrationId, seller.legalRegistrationSchemeId);
+        if (!inv.orderReference && Array.isArray(inv.lines) && inv.lines.some(line => line?.orderLineReference))
+            missingOrder();
+        return;
+    }
+    // XML may contain repeated groups or explicitly empty elements. Use
+    // the original nodes for the two XPath presence tests and locations.
+    if (root.namespace === source_rules_rsm) {
+        const transaction = one(root, source_rules_rsm, "SupplyChainTradeTransaction");
+        if (!transaction)
+            return;
+        const header = one(transaction, source_rules_ram, "ApplicableHeaderTradeAgreement");
+        const seller = one(header, source_rules_ram, "SellerTradeParty");
+        if (seller)
+            for (const org of childrenNamed(seller, source_rules_ram, "SpecifiedLegalOrganization"))
+                for (const id of childrenNamed(org, source_rules_ram, "ID"))
+                    legal(id.text, attr(id, "schemeID"), id);
+        if (header && childrenNamed(header, source_rules_ram, "BuyerOrderReferencedDocument").some(ref => one(ref, source_rules_ram, "IssuerAssignedID")))
+            return;
+        for (const line of childrenNamed(transaction, source_rules_ram, "IncludedSupplyChainTradeLineItem"))
+            for (const agreement of childrenNamed(line, source_rules_ram, "SpecifiedLineTradeAgreement"))
+                for (const ref of childrenNamed(agreement, source_rules_ram, "BuyerOrderReferencedDocument"))
+                    for (const id of childrenNamed(ref, source_rules_ram, "LineID"))
+                        missingOrder(id);
+    }
+    else {
+        const seller = one(one(root, source_rules_CAC, "AccountingSupplierParty"), source_rules_CAC, "Party");
+        if (seller)
+            for (const org of childrenNamed(seller, source_rules_CAC, "PartyLegalEntity"))
+                for (const id of childrenNamed(org, source_rules_CBC, "CompanyID"))
+                    legal(id.text, attr(id, "schemeID"), id);
+        if (childrenNamed(root, source_rules_CAC, "OrderReference").some(ref => one(ref, source_rules_CBC, "ID")))
+            return;
+        for (const line of root.children.filter(isLine))
+            for (const ref of childrenNamed(line, source_rules_CAC, "OrderLineReference"))
+                for (const id of childrenNamed(ref, source_rules_CBC, "LineID"))
+                    missingOrder(id);
+    }
+}
+// OpenPeppol BIS 3.0.21 domestic rules apply to UBL only. The German flags use
+// postal countries, even if VAT registration or delivery countries differ.
+function domesticFields(root, fail) {
+    const seller = one(one(root, source_rules_CAC, "AccountingSupplierParty"), source_rules_CAC, "Party");
+    const buyer = one(one(root, source_rules_CAC, "AccountingCustomerParty"), source_rules_CAC, "Party");
+    function country(party) {
+        const address = one(party, source_rules_CAC, "PostalAddress");
+        const code = one(one(address, source_rules_CAC, "Country"), source_rules_CBC, "IdentificationCode");
+        return code?.text.replace(/[ \t\r\n]+/g, " ").replace(/^ | $/g, "").toUpperCase();
+    }
+    if (!seller || !buyer || country(seller) !== "DE" || country(buyer) !== "DE")
+        return false;
+    // Each group is independent. In particular, a buyer contact cannot
+    // supply the seller's details. A missing group gets one actionable finding.
+    function required(group, name, rule, term, label, fix) {
+        // XPath tests for any child with nonempty normalize-space(). Only
+        // ordinary XML whitespace collapses. Syntax and format checks are separate.
+        const fields = childrenNamed(group, source_rules_CBC, name);
+        if (fields.some(field => /[^ \t\r\n]/.test(field.text)))
+            return;
+        fail(rule, term, label + " is required because both parties have German postal addresses.", fix + " and export again.", fields[0] ?? group);
+    }
+    required(root, "BuyerReference", "DE-R-015", "BT-10", "The buyer reference", "Ask the buyer for their reference. Add it to BuyerReference even if you have an order number");
+    for (const total of childrenNamed(root, source_rules_CAC, "TaxTotal")) {
+        for (const subtotal of childrenNamed(total, source_rules_CAC, "TaxSubtotal")) {
+            const categories = childrenNamed(subtotal, source_rules_CAC, "TaxCategory");
+            if (!categories.some(cat => childrenNamed(cat, source_rules_CBC, "Percent").some(rate => /[^ \t\r\n]/.test(rate.text))))
+                fail("DE-R-014", "BT-119", "Each VAT breakdown needs a rate when both parties have German postal addresses.", "Check this category’s rate in your tax records. Include it in TaxCategory/Percent, even if it is zero.", one(categories[0], source_rules_CBC, "Percent") ?? categories[0] ?? subtotal);
+        }
+    }
+    const registered = childrenNamed(seller, source_rules_CAC, "PartyTaxScheme").some(scheme => childrenNamed(scheme, source_rules_CBC, "CompanyID").some(id => /[^ \t\r\n]/.test(id.text)));
+    if (!registered && !one(root, source_rules_CAC, "TaxRepresentativeParty")) {
+        // DE-R-016 reads the categories on lines and document-level adjustments,
+        // independently of the stated breakdown and the buyer's tax registration.
+        const taxed = (parent, name) => childrenNamed(parent, source_rules_CAC, name).some(category => childrenNamed(category, source_rules_CBC, "ID").some(id => /^(S|Z|E|AE|K|G|L|M)$/.test(id.text)));
+        if (root.children.some(child => (isLine(child) && childrenNamed(child, source_rules_CAC, "Item").some(item => taxed(item, "ClassifiedTaxCategory"))) ||
+            (child.namespace === source_rules_CAC && child.local === "AllowanceCharge" &&
+                childrenNamed(child, source_rules_CBC, "ChargeIndicator").some(flag => flag.text === "true" || flag.text === "false") &&
+                taxed(child, "TaxCategory"))))
+            fail("DE-R-016", ["BT-31", "BT-32", "BG-11"], "The VAT categories on this German domestic invoice require seller tax details.", "Add the seller’s VAT or tax registration number to PartyTaxScheme/CompanyID. If a tax representative acts for the seller, include their details instead.", seller);
+    }
+    for (const terms of childrenNamed(root, source_rules_CAC, "PaymentTerms")) {
+        const note = one(terms, source_rules_CBC, "Note");
+        if (!note)
+            continue;
+        // Only a line starting with # is a structured discount. Ordinary text
+        // (including # inside a line) must not trigger the discount grammar.
+        const lines = note.text.split(/\r?\n/);
+        if (lines.some((raw, index) => {
+            const line = raw.replace(/[ \t\r]+/g, " ").replace(/^ | $/g, "");
+            return line.startsWith("#") && (index === lines.length - 1 ||
+                !/^#SKONTO#TAGE=[0-9]+#PROZENT=[0-9]+\.[0-9]{2}(#BASISBETRAG=-?[0-9]+\.[0-9]{2})?#$/.test(line));
+        }))
+            fail("DE-R-018", "BT-20", "The buyer cannot read a discount line in the payment terms. A line starting with # needs the German Skonto format.", "Use a separate line such as #SKONTO#TAGE=14#PROZENT=2.00# with your actual terms. End it with a line break.", note);
+    }
+    // The 3.0.21 XPath compares literal filenames across sibling references.
+    const filenames = new Set();
+    attachments: for (const ref of childrenNamed(root, source_rules_CAC, "AdditionalDocumentReference")) {
+        const current = childrenNamed(ref, source_rules_CAC, "Attachment").flatMap(a => childrenNamed(a, source_rules_CBC, "EmbeddedDocumentBinaryObject"));
+        for (const file of current) {
+            const name = attr(file, "filename");
+            if (name !== undefined && filenames.has(name)) {
+                fail("DE-R-022", "BT-125", "Two supporting documents have the same filename. The buyer could overwrite one when saving the files.", "Give each attachment a unique filename in your invoice software and export again.", file);
+                break attachments;
+            }
+        }
+        for (const file of current) {
+            const name = attr(file, "filename");
+            if (name !== undefined)
+                filenames.add(name);
+        }
+    }
+    const contacts = childrenNamed(seller, source_rules_CAC, "Contact");
+    if (!contacts.length)
+        fail("DE-R-002", "BG-6", "The buyer needs a seller contact for questions about this German domestic invoice.", "Add the contact name, telephone number and email address to the seller’s Contact group and export again.", seller);
+    for (const address of childrenNamed(seller, source_rules_CAC, "PostalAddress")) {
+        required(address, "CityName", "DE-R-003", "BT-37", "The seller’s city", "Add the city to PostalAddress/CityName in the seller record");
+        required(address, "PostalZone", "DE-R-004", "BT-38", "The seller’s postcode", "Add the postcode to PostalAddress/PostalZone in the seller record");
+    }
+    for (const contact of contacts) {
+        required(contact, "Name", "DE-R-005", "BT-41", "The seller’s contact name", "Add the person or department to Contact/Name in the seller record");
+        required(contact, "Telephone", "DE-R-006", "BT-42", "The seller’s contact telephone number", "Add the telephone number to Contact/Telephone in the seller record");
+        required(contact, "ElectronicMail", "DE-R-007", "BT-43", "The seller’s contact email address", "Add the email address to Contact/ElectronicMail in the seller record");
+    }
+    for (const address of childrenNamed(buyer, source_rules_CAC, "PostalAddress")) {
+        required(address, "CityName", "DE-R-008", "BT-52", "The buyer’s city", "Add the city to PostalAddress/CityName in the customer record");
+        required(address, "PostalZone", "DE-R-009", "BT-53", "The buyer’s postcode", "Add the postcode to PostalAddress/PostalZone in the customer record");
+    }
+    for (const delivery of childrenNamed(root, source_rules_CAC, "Delivery")) {
+        for (const location of childrenNamed(delivery, source_rules_CAC, "DeliveryLocation")) {
+            for (const address of childrenNamed(location, source_rules_CAC, "Address")) {
+                required(address, "CityName", "DE-R-010", "BT-77", "The delivery city", "Add the delivery city to CityName in DeliveryLocation/Address");
+                required(address, "PostalZone", "DE-R-011", "BT-78", "The delivery postcode", "Add the delivery postcode to PostalZone in DeliveryLocation/Address");
+            }
+        }
+    }
+    return true;
+}
+// The invoice model assumes VAT, so inspect the supplied scheme before
+// accepting a category. Registration schemes on parties can name other taxes.
+function vatScheme(node, parent, cii, fail) {
+    const line = parent.local === (cii ? "SpecifiedLineTradeSettlement" : "Item");
+    const breakdown = parent.local === (cii ? "ApplicableHeaderTradeSettlement" : "TaxSubtotal");
+    if (cii) {
+        const type = one(node, source_rules_ram, "TypeCode");
+        // CEN CII-DT-037 requires a literal VAT. BR-CO-04 and BR-47 ignore case.
+        if (type && type.text !== "VAT")
+            fail("CII-DT-037", line ? "BT-151" : "BT-118", "This tax group needs the exact code VAT so the buyer can identify the tax.", "Check the tax in the source invoice. Use VAT in TypeCode only for value added tax.", type);
+        if (node.local !== "ApplicableTradeTax" || (!line && !breakdown) || type?.text.toUpperCase() === "VAT")
+            return;
+        fail(line ? "BR-CO-04" : "BR-47", line ? "BT-151" : "BT-118", "The VAT category has no matching VAT tax type.", "Check the tax category and use TypeCode VAT for value added tax.", type ?? node);
+        return;
+    }
+    if (!(line && node.local === "ClassifiedTaxCategory") && !(breakdown && node.local === "TaxCategory"))
+        return;
+    const scheme = one(node, source_rules_CAC, "TaxScheme");
+    const id = one(scheme, source_rules_CBC, "ID");
+    if (id?.text.trim().toUpperCase() === "VAT")
+        return;
+    fail(line ? "BR-CO-04" : "BR-47", line ? "BT-151" : "BT-118", "The buyer cannot identify the VAT category because the tax scheme is missing or differs from VAT.", "Check the tax in your invoice. Use VAT in TaxScheme/ID only for value added tax.", id ?? scheme ?? node);
+}
+// A caller validating a model for UBL gets the very same checks as a file.
+// This path uses the emitted header, including optional groups and defaults.
+function peppolUblHeader(root, fail) {
+    const domestic = domesticFields(root, fail);
+    paymentGroups(root, false, domestic, fail);
+    const second = childrenNamed(root, source_rules_CBC, "Note")[1];
+    if (!domestic && second)
+        fail("PEPPOL-EN16931-R002", "BT-22", "Peppol UBL allows multiple invoice notes only for German domestic invoices.", "Combine the invoice notes into one Note. Leave line notes on their own lines.", second);
+}
+function sourceRules(inv, root, xr, fail) {
+    const cii = root.namespace === source_rules_rsm;
+    const huf = inv.currency === "HUF";
+    taxCurrencies(root, cii, xr, fail);
+    if (!xr) {
+        dutchSellerFields(inv, root, fail);
+        italianSellerFields(inv, root, undefined, fail);
+    }
+    if (!cii && !xr)
+        peppolUblHeader(root, fail);
+    else
+        paymentGroups(root, xr, false, fail);
+    // Peppol CII R002 is distinct from UBL. The German domestic exception
+    // is UBL-only. XRechnung does not apply this Peppol assertion.
+    if (cii && !xr) {
+        const document = one(root, source_rules_rsm, "ExchangedDocument");
+        const notes = document ? childrenNamed(document, source_rules_ram, "IncludedNote") : [];
+        const subject = notes.length && one(notes[0], source_rules_ram, "SubjectCode");
+        const offender = notes[1] ?? subject;
+        if (offender)
+            fail("PEPPOL-EN16931-R002", notes[1] ? "BT-22" : "BT-21", "Peppol CII allows one invoice note without a subject code.", "Combine the document notes in one IncludedNote. Put any subject in Content and remove SubjectCode.", offender);
+    }
+    const currency = value(root, source_rules_CBC, "DocumentCurrencyCode");
+    if (xr && !cii)
+        totals(root, false, fail);
+    return (node, parent) => {
+        const { namespace: ns, local } = node;
+        if (cii ? ns === source_rules_ram && local.endsWith("TradeTax") :
+            ns === source_rules_CAC && (local === "ClassifiedTaxCategory" || local === "TaxCategory"))
+            vatScheme(node, parent, cii, fail);
+        // XRechnung 3.0.2 uses XPath name(), not local-name(), for this one
+        // exception. Alternate prefixes are valid XML but fail at this receiver.
+        const delivery = cii && ns === source_rules_ram && local === "ApplicableHeaderTradeDelivery";
+        const exempt = cii ? delivery && node.qname === "ram:ApplicableHeaderTradeDelivery" :
+            xr && ns === source_rules_CBC && local === "ID" && parent.namespace === source_rules_CAC && parent.local === "OrderReference";
+        // OpenPeppol BIS 3.0.21 has R008 for UBL only. XRechnung 3 also
+        // applies it to CII. Required fields still have individual rules.
+        if ((xr || !cii) && !exempt && !node.children.length && !/[^ \t\r\n]/.test(node.text))
+            fail("PEPPOL-EN16931-R008", [], delivery
+                ? `KoSIT checks the exact prefix on the empty delivery group at XML line ${node.line}.`
+                : `An XML element on line ${node.line} is empty.`, delivery
+                ? "Use ram:ApplicableHeaderTradeDelivery in the export template. Bind ram to the same namespace as the current delivery group and check again."
+                : "Fill in the field in the source record. If it is optional, omit the entire element when exporting.");
+        // R130 compares each gross and net price unit with the quantity
+        // billed on that same line, independently of code-list membership.
+        if (cii && ns === source_rules_ram && local === "IncludedSupplyChainTradeLineItem") {
+            const units = new Set(childrenNamed(node, source_rules_ram, "SpecifiedLineTradeDelivery")
+                .flatMap(d => childrenNamed(d, source_rules_ram, "BilledQuantity").map(q => attr(q, "unitCode"))));
+            for (const agreement of childrenNamed(node, source_rules_ram, "SpecifiedLineTradeAgreement")) {
+                for (const price of agreement.children) {
+                    if (price.namespace !== source_rules_ram || (price.local !== "NetPriceProductTradePrice" && price.local !== "GrossPriceProductTradePrice"))
+                        continue;
+                    for (const basis of childrenNamed(price, source_rules_ram, "BasisQuantity")) {
+                        const unit = attr(basis, "unitCode");
+                        if (unit !== undefined && !units.has(unit))
+                            fail("PEPPOL-EN16931-R130", "BT-150", `The price unit on XML line ${basis.line} does not match the billed quantity unit.`, "Check the price and billed quantity on this line. Use the same unitCode on BasisQuantity and BilledQuantity.", basis);
+                    }
+                }
+            }
+        }
+        // CEN CII-DT-021/022 cover every RAM *ReferencedDocument, including
+        // orders and contracts. Only a supporting document can carry these fields.
+        if (cii && ns === source_rules_ram && local.endsWith("ReferencedDocument") &&
+            !(local === "AdditionalReferencedDocument" && one(node, source_rules_ram, "TypeCode")?.text === "916")) {
+            if (one(node, source_rules_ram, "Name"))
+                fail("CII-DT-021", "BT-123", `Only a supporting document can have a Name in the reference at XML line ${node.line}.`, "For a supporting document, use AdditionalReferencedDocument with TypeCode 916. Otherwise omit Name from this reference.");
+            if (one(node, source_rules_ram, "AttachmentBinaryObject"))
+                fail("CII-DT-022", "BT-125", `The reference at XML line ${node.line} cannot carry an attachment without a supporting document type.`, "Put the attachment in AdditionalReferencedDocument with TypeCode 916 in the invoice header.");
+        }
+        if (!cii && ns === source_rules_CAC && local === "PartyTaxScheme" &&
+            (!one(node, source_rules_CBC, "CompanyID") || !one(one(node, source_rules_CAC, "TaxScheme"), source_rules_CBC, "ID")))
+            fail("UBL-SR-53", [], `The tax registration on XML line ${node.line} is incomplete.`, "Include CompanyID and the tax scheme ID. Remove the group if the registration does not apply.", node);
+        if (cii && ns === source_rules_ram && local === "BillingSpecifiedPeriod") {
+            const start = one(node, source_rules_ram, "StartDateTime"), end = one(node, source_rules_ram, "EndDateTime");
+            if (start && end && (attrIfDate(start) !== "102" || attrIfDate(end) !== "102")) {
+                const line = parent.local === "SpecifiedLineTradeSettlement";
+                fail(line ? "BR-30" : "BR-29", line ? "BG-26" : "BG-14", `The period on XML line ${node.line} cannot be compared because its date format is missing or invalid.`, "Use YYYYMMDD and format 102 on both DateTimeString elements.", node);
+            }
+        }
+        if (!xr) {
+            if (!cii && ns === source_rules_CBC &&
+                (invoiceAmounts.has(local) || (local === "TaxAmount" && parent.namespace === source_rules_CAC &&
+                    (parent.local === "TaxSubtotal" || (parent.local === "TaxTotal" && one(parent, source_rules_CAC, "TaxSubtotal"))))) &&
+                (!currency || attr(node, "currencyID") !== currency))
+                fail("PEPPOL-EN16931-R051", "BT-5", `The amount on XML line ${node.line} needs the invoice currency.`, "Check the amount in the source invoice. Convert it if necessary before setting currencyID to DocumentCurrencyCode.", node);
+            if (cii && ns === udt && local === "DateTimeString" &&
+                (attr(node, "format")?.trim() !== "102" || !/^20[0-9]{6}$/.test(node.text)))
+                fail("PEPPOL-EN16931-F001", [], `The CII date on XML line ${node.line} does not match the Peppol format.`, 'Use eight digits in YYYYMMDD order with format="102". Peppol CII accepts years 2000 through 2099.', node);
+            if (cii ? ns === source_rules_ram && local === "SpecifiedTradeAllowanceCharge" : ns === source_rules_CAC && local === "AllowanceCharge")
+                reasonCodes(node, cii, fail);
+        }
+        // Check the source values. Normalizing a missing amount to zero or
+        // comparing binary floats can change a verdict at the ±0.02 boundary.
+        if (!xr) {
+            if (cii && ns === source_rules_ram && local === "SpecifiedTradeAllowanceCharge")
+                adjustment(node, parent.local === "SpecifiedLineTradeSettlement", true, false, fail, inv.currency);
+            if (!cii && ns === source_rules_CAC && local === "AllowanceCharge" && (parent === root || isLine(parent)))
+                adjustment(node, parent !== root, false, false, fail, inv.currency);
+            return;
+        }
+        const singleton = (name, rule, term, required = false) => {
+            const count = childrenNamed(node, cii ? source_rules_ram : source_rules_CBC, name).length;
+            if (count > 1 || (required && count === 0))
+                fail(rule, term, `The ${local} group on XML line ${node.line} contains ${count} ${name} elements.`, required ? `Supply exactly one ${name} per group.` : `Keep at most one ${name} per group.`);
+        };
+        if (!cii && ns === source_rules_CAC) {
+            switch (local) {
+                case "TaxRepresentativeParty":
+                    if (!childrenNamed(node, source_rules_CAC, "PartyTaxScheme").some(s => value(one(s, source_rules_CAC, "TaxScheme"), source_rules_CBC, "ID")?.toUpperCase() === "VAT" && one(s, source_rules_CBC, "CompanyID")))
+                        fail("BR-56", "BT-63", "The tax representative has no VAT registration under the VAT scheme.", "Enter the representative’s VAT number and set the tax scheme to VAT.");
+                    break;
+                case "TaxCategory":
+                    if (parent.local === "TaxSubtotal")
+                        singleton("TaxExemptionReason", "UBL-SR-32", "BT-120");
+                    break;
+                case "AllowanceCharge":
+                    if (parent === root || isLine(parent)) {
+                        const charge = ["1", "true"].includes(value(node, source_rules_CBC, "ChargeIndicator") ?? "");
+                        singleton("AllowanceChargeReason", charge ? "UBL-SR-31" : "UBL-SR-30", charge ? "BT-104" : "BT-97");
+                        adjustment(node, parent !== root, false, huf, fail, inv.currency);
+                    }
+                    break;
+                case "AdditionalDocumentReference":
+                    singleton("DocumentDescription", "UBL-SR-33", "BT-123");
+                    break;
+            }
+        }
+        if (!cii || ns !== source_rules_ram)
+            return;
+        switch (local) {
+            case "ApplicableHeaderTradeSettlement": {
+                totals(node, true, fail);
+                const terms = childrenNamed(node, source_rules_ram, "SpecifiedTradePaymentTerms");
+                if (terms.length > 1)
+                    fail("CII-SR-452", "BT-20", "Payment terms are split between groups.", "Combine the terms in one SpecifiedTradePaymentTerms group.");
+                if (terms.flatMap(t => childrenNamed(t, source_rules_ram, "Description")).length > 1)
+                    fail("CII-SR-453", "BT-20", "The payment terms have multiple descriptions.", "Combine the terms in one Description.");
+                break;
+            }
+            case "SpecifiedTradeAllowanceCharge":
+                adjustment(node, parent.local === "SpecifiedLineTradeSettlement", true, huf, fail, inv.currency);
+                break;
+            case "SellerTaxRepresentativeTradeParty":
+                if (!childrenNamed(node, source_rules_ram, "SpecifiedTaxRegistration").some(s => childrenNamed(s, source_rules_ram, "ID").some(id => attr(id, "schemeID") === "VA" && id.text.trim())))
+                    fail("BR-56", "BT-63", "The tax representative has no VAT registration under scheme VA.", "Include the representative’s VAT number with schemeID VA.");
+                break;
+            case "AdditionalReferencedDocument": {
+                const code = value(node, source_rules_ram, "TypeCode");
+                if (one(node, source_rules_ram, "URIID") && code !== "916")
+                    fail("CII-DT-015", "BT-124", "A link must refer to a supporting document.", "Use TypeCode 916 for the supporting document link.");
+                if (code && !["50", "130", "916"].includes(code))
+                    fail("CII-DT-018", "BT-122", "The document reference type is unsupported.", "Use 50 for a tender or lot, 130 for an invoiced object or 916 for a supporting document.");
+                break;
+            }
+            case "ApplicableProductCharacteristic":
+                singleton("Description", "CII-SR-069", "BT-160", true);
+                singleton("Value", "CII-SR-072", "BT-161", true);
+                break;
+            case "OriginTradeCountry":
+                singleton("ID", "CII-SR-090", "BT-159", true);
+                break;
+            case "AppliedTradeAllowanceCharge":
+                if (parent.local === "GrossPriceProductTradePrice")
+                    singleton("ActualAmount", "CII-SR-440", "BT-147");
+                break;
+        }
+    };
+}
+function attrIfDate(node) {
+    const date = one(node, udt, "DateTimeString");
+    return date && attr(date, "format");
+}
+
+;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/date-feedback.js
+const DATE_HELP = "https://github.com/attestwire/en16931#date-errors-in-forms";
+const months = "January February March April May June July August September October November December".split(" ");
+function label(path) {
+    switch (path) {
+        case "issueDate": return "invoice issue date";
+        case "dueDate": return "payment due date";
+        case "taxPointDate": return "VAT tax point date";
+        case "deliveryDate": return "delivery date";
+        case "invoicingPeriod.startDate": return "start date of the billing period";
+        case "invoicingPeriod.endDate": return "end date of the billing period";
+    }
+    // The user sees one-based positions. The input path retains the array index.
+    const position = Number(path.slice(path.indexOf("[") + 1, path.indexOf("]"))) + 1;
+    if (path.startsWith("precedingInvoices"))
+        return `issue date on previous invoice ${position}`;
+    return `period ${path.endsWith("startDate") ? "start" : "end"} date on line ${position}`;
+}
+function explain(path, value, cii) {
+    const name = label(path);
+    const match = typeof value === "string" && /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+    if (!match)
+        return cii
+            ? `Enter the ${name} as YYYYMMDD, for example 20260731.`
+            : `Enter the ${name} as YYYY-MM-DD, for example 2026-07-31.`;
+    const year = Number(match[1]), month = Number(match[2]), day = Number(match[3]);
+    if (year < 100)
+        return `Check the year in the ${name}. Attestwire supports years 0100 to 9999.`;
+    if (month < 1 || month > 12)
+        return `Enter a month from 01 to 12 for the ${name}.`;
+    const last = new Date(Date.UTC(year, month, 0)).getUTCDate();
+    if (day < 1)
+        return `Enter a day from 01 to ${last} for the ${name}.`;
+    return `${months[month - 1]} ${match[1]} has only ${last} days. Check the ${name} and enter it again.`;
+}
+/** File diagnostics use the source syntax and XPath instead of an invoice object path. */
+function dateFeedback(inputPath, value, document) {
+    const shortMessage = explain(inputPath, value, document?.root.local === "CrossIndustryInvoice");
+    // CII stores format 102 as eight digits even when the common model
+    // uses an ISO date. Never send a reader back to the UBL representation.
+    if (document?.root.local === "CrossIndustryInvoice") {
+        return {
+            shortMessage,
+            message: shortMessage + " A CII checker can accept eight digits even when the day does not exist.",
+            fix: "Confirm the " + label(inputPath) + " in the source records. Export it as YYYYMMDD with format 102.",
+            example: "20260731",
+        };
+    }
+    return document ? { shortMessage } : { inputPath, shortMessage };
+}
+/** One message per missing issue date or malformed date field. The detailed findings stay intact. */
+function dateFieldErrors(result) {
+    const fields = new Map();
+    for (const { inputPath, shortMessage } of result.errors) {
+        if (inputPath && shortMessage && !fields.has(inputPath)) {
+            fields.set(inputPath, { inputPath, shortMessage, docsUrl: DATE_HELP });
+        }
+    }
+    return [...fields.values()];
+}
+
+;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/codelists/country.js
+/**
+ * GENERATED FILE — do not edit by hand.
+ *
+ * Source:  ConnectingEurope/eInvoicing-EN16931
+ *          ubl/schematron/codelist/EN16931-UBL-codes.sch
+ * Ref:     validation-1.3.16
+ * Lists:   BR-CL-14 (ISO 3166-1 alpha-2)
+ * Emitted: 2026-08-10 by scripts/build-codelists.mjs
+ *
+ * This is the same artefact the KoSIT validator evaluates, so a BR-CL finding
+ * here and a BR-CL finding from KoSIT are drawn from one source of truth.
+ * Regenerate with: node scripts/build-codelists.mjs
+ */
+/**
+ * ISO 3166-1 alpha-2 country codes, as admitted by BR-CL-14 for every
+ * `cac:Country/cbc:IdentificationCode` in the document (BT-40 seller,
+ * BT-55 buyer, BT-69 tax representative, BT-80 deliver-to).
+ *
+ * Note `1A` (Kosovo, the ISO "user-assigned" code the list carries) and
+ * that Greece is `GR` here — `EL` is a VAT-number prefix only (BR-CO-09),
+ * not a country code, and is deliberately absent.
+ *
+ * 251 codes.
+ */
+const COUNTRY_CODES = Object.freeze([
+    "1A", "AD", "AE", "AF", "AG", "AI", "AL", "AM", "AO", "AQ", "AR", "AS",
+    "AT", "AU", "AW", "AX", "AZ", "BA", "BB", "BD", "BE", "BF", "BG", "BH",
+    "BI", "BJ", "BL", "BM", "BN", "BO", "BQ", "BR", "BS", "BT", "BV", "BW",
+    "BY", "BZ", "CA", "CC", "CD", "CF", "CG", "CH", "CI", "CK", "CL", "CM",
+    "CN", "CO", "CR", "CU", "CV", "CW", "CX", "CY", "CZ", "DE", "DJ", "DK",
+    "DM", "DO", "DZ", "EC", "EE", "EG", "EH", "ER", "ES", "ET", "FI", "FJ",
+    "FK", "FM", "FO", "FR", "GA", "GB", "GD", "GE", "GF", "GG", "GH", "GI",
+    "GL", "GM", "GN", "GP", "GQ", "GR", "GS", "GT", "GU", "GW", "GY", "HK",
+    "HM", "HN", "HR", "HT", "HU", "ID", "IE", "IL", "IM", "IN", "IO", "IQ",
+    "IR", "IS", "IT", "JE", "JM", "JO", "JP", "KE", "KG", "KH", "KI", "KM",
+    "KN", "KP", "KR", "KW", "KY", "KZ", "LA", "LB", "LC", "LI", "LK", "LR",
+    "LS", "LT", "LU", "LV", "LY", "MA", "MC", "MD", "ME", "MF", "MG", "MH",
+    "MK", "ML", "MM", "MN", "MO", "MP", "MQ", "MR", "MS", "MT", "MU", "MV",
+    "MW", "MX", "MY", "MZ", "NA", "NC", "NE", "NF", "NG", "NI", "NL", "NO",
+    "NP", "NR", "NU", "NZ", "OM", "PA", "PE", "PF", "PG", "PH", "PK", "PL",
+    "PM", "PN", "PR", "PS", "PT", "PW", "PY", "QA", "RE", "RO", "RS", "RU",
+    "RW", "SA", "SB", "SC", "SD", "SE", "SG", "SH", "SI", "SJ", "SK", "SL",
+    "SM", "SN", "SO", "SR", "SS", "ST", "SV", "SX", "SY", "SZ", "TC", "TD",
+    "TF", "TG", "TH", "TJ", "TK", "TL", "TM", "TN", "TO", "TR", "TT", "TV",
+    "TW", "TZ", "UA", "UG", "UM", "US", "UY", "UZ", "VA", "VC", "VE", "VG",
+    "VI", "VN", "VU", "WF", "WS", "XI", "YE", "YT", "ZA", "ZM", "ZW",
+]);
+/** Membership lookup for {@link COUNTRY_CODES}. */
+const COUNTRY_CODES_SET = new Set(COUNTRY_CODES);
+
+;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/codelists/tax-point-date.js
+/**
+ * GENERATED FILE — do not edit by hand.
+ *
+ * Source:  ConnectingEurope/eInvoicing-EN16931
+ *          ubl/schematron/codelist/EN16931-UBL-codes.sch
+ * Ref:     validation-1.3.16
+ * Lists:   BR-CL-06 (UNTDID 2005, EN 16931 restriction)
+ * Emitted: 2026-08-10 by scripts/build-codelists.mjs
+ *
+ * This is the same artefact the KoSIT validator evaluates, so a BR-CL finding
+ * here and a BR-CL finding from KoSIT are drawn from one source of truth.
+ * Regenerate with: node scripts/build-codelists.mjs
+ */
+/**
+ * Value added tax point date codes (BT-8), admitted by BR-CL-06.
+ *
+ * A restriction of UNTDID 2005 down to three codes, and the restriction is
+ * the whole point: BT-8 says *which event* fixes the tax point, and only
+ * three events are recognised — `3` invoice date, `35` actual delivery
+ * date, `432` payment date. BT-8 is mutually exclusive with BT-7, the
+ * explicit tax point date (BR-CO-03).
+ *
+ * 3 codes.
+ */
+const VAT_POINT_DATE_CODES = Object.freeze([
+    "3", "35", "432",
+]);
+/** Membership lookup for {@link VAT_POINT_DATE_CODES}. */
+const VAT_POINT_DATE_CODES_SET = new Set(VAT_POINT_DATE_CODES);
+
+;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/codelists/object-scheme.js
+/**
+ * GENERATED FILE — do not edit by hand.
+ *
+ * Source:  ConnectingEurope/eInvoicing-EN16931
+ *          ubl/schematron/codelist/EN16931-UBL-codes.sch
+ * Ref:     validation-1.3.16
+ * Lists:   BR-CL-07 (UNTDID 1153, EN 16931 restriction)
+ * Emitted: 2026-08-10 by scripts/build-codelists.mjs
+ *
+ * This is the same artefact the KoSIT validator evaluates, so a BR-CL finding
+ * here and a BR-CL finding from KoSIT are drawn from one source of truth.
+ * Regenerate with: node scripts/build-codelists.mjs
+ */
+/**
+ * Scheme identifiers for the invoiced object identifier (BT-18-1), and for
+ * the line object identifier scheme (BT-128-1), admitted by BR-CL-07.
+ *
+ * UNTDID 1153 is a reference-qualifier list: the code says what *kind* of
+ * thing the identifier names, so the receiver knows whether it is looking
+ * at a contract number, a meter, a vehicle or a case file. Common values:
+ * `AAJ` delivery order number, `ABT` sender's reference, `AGA` package
+ * number, `ALO` receiving advice number.
+ *
+ * 818 codes.
+ */
+const OBJECT_SCHEME_CODES = Object.freeze([
+    "AAA", "AAB", "AAC", "AAD", "AAE", "AAF", "AAG", "AAH", "AAI", "AAJ",
+    "AAK", "AAL", "AAM", "AAN", "AAO", "AAP", "AAQ", "AAR", "AAS", "AAT",
+    "AAU", "AAV", "AAW", "AAX", "AAY", "AAZ", "ABA", "ABB", "ABC", "ABD",
+    "ABE", "ABF", "ABG", "ABH", "ABI", "ABJ", "ABK", "ABL", "ABM", "ABN",
+    "ABO", "ABP", "ABQ", "ABR", "ABS", "ABT", "ABU", "ABV", "ABW", "ABX",
+    "ABY", "ABZ", "AC", "ACA", "ACB", "ACC", "ACD", "ACE", "ACF", "ACG", "ACH",
+    "ACI", "ACJ", "ACK", "ACL", "ACN", "ACO", "ACP", "ACQ", "ACR", "ACT",
+    "ACU", "ACV", "ACW", "ACX", "ACY", "ACZ", "ADA", "ADB", "ADC", "ADD",
+    "ADE", "ADF", "ADG", "ADI", "ADJ", "ADK", "ADL", "ADM", "ADN", "ADO",
+    "ADP", "ADQ", "ADT", "ADU", "ADV", "ADW", "ADX", "ADY", "ADZ", "AE", "AEA",
+    "AEB", "AEC", "AED", "AEE", "AEF", "AEG", "AEH", "AEI", "AEJ", "AEK",
+    "AEL", "AEM", "AEN", "AEO", "AEP", "AEQ", "AER", "AES", "AET", "AEU",
+    "AEV", "AEW", "AEX", "AEY", "AEZ", "AF", "AFA", "AFB", "AFC", "AFD", "AFE",
+    "AFF", "AFG", "AFH", "AFI", "AFJ", "AFK", "AFL", "AFM", "AFN", "AFO",
+    "AFP", "AFQ", "AFR", "AFS", "AFT", "AFU", "AFV", "AFW", "AFX", "AFY",
+    "AFZ", "AGA", "AGB", "AGC", "AGD", "AGE", "AGF", "AGG", "AGH", "AGI",
+    "AGJ", "AGK", "AGL", "AGM", "AGN", "AGO", "AGP", "AGQ", "AGR", "AGS",
+    "AGT", "AGU", "AGV", "AGW", "AGX", "AGY", "AGZ", "AHA", "AHB", "AHC",
+    "AHD", "AHE", "AHF", "AHG", "AHH", "AHI", "AHJ", "AHK", "AHL", "AHM",
+    "AHN", "AHO", "AHP", "AHQ", "AHR", "AHS", "AHT", "AHU", "AHV", "AHX",
+    "AHY", "AHZ", "AIA", "AIB", "AIC", "AID", "AIE", "AIF", "AIG", "AIH",
+    "AII", "AIJ", "AIK", "AIL", "AIM", "AIN", "AIO", "AIP", "AIQ", "AIR",
+    "AIS", "AIT", "AIU", "AIV", "AIW", "AIX", "AIY", "AIZ", "AJA", "AJB",
+    "AJC", "AJD", "AJE", "AJF", "AJG", "AJH", "AJI", "AJJ", "AJK", "AJL",
+    "AJM", "AJN", "AJO", "AJP", "AJQ", "AJR", "AJS", "AJT", "AJU", "AJV",
+    "AJW", "AJX", "AJY", "AJZ", "AKA", "AKB", "AKC", "AKD", "AKE", "AKF",
+    "AKG", "AKH", "AKI", "AKJ", "AKK", "AKL", "AKM", "AKN", "AKO", "AKP",
+    "AKQ", "AKR", "AKS", "AKT", "AKU", "AKV", "AKW", "AKX", "AKY", "AKZ",
+    "ALA", "ALB", "ALC", "ALD", "ALE", "ALF", "ALG", "ALH", "ALI", "ALJ",
+    "ALK", "ALL", "ALM", "ALN", "ALO", "ALP", "ALQ", "ALR", "ALS", "ALT",
+    "ALU", "ALV", "ALW", "ALX", "ALY", "ALZ", "AMA", "AMB", "AMC", "AMD",
+    "AME", "AMF", "AMG", "AMH", "AMI", "AMJ", "AMK", "AML", "AMM", "AMN",
+    "AMO", "AMP", "AMQ", "AMR", "AMS", "AMT", "AMU", "AMV", "AMW", "AMX",
+    "AMY", "AMZ", "ANA", "ANB", "ANC", "AND", "ANE", "ANF", "ANG", "ANH",
+    "ANI", "ANJ", "ANK", "ANL", "ANM", "ANN", "ANO", "ANP", "ANQ", "ANR",
+    "ANS", "ANT", "ANU", "ANV", "ANW", "ANX", "ANY", "AOA", "AOD", "AOE",
+    "AOF", "AOG", "AOH", "AOI", "AOJ", "AOK", "AOL", "AOM", "AON", "AOO",
+    "AOP", "AOQ", "AOR", "AOS", "AOT", "AOU", "AOV", "AOW", "AOX", "AOY",
+    "AOZ", "AP", "APA", "APB", "APC", "APD", "APE", "APF", "APG", "APH", "API",
+    "APJ", "APK", "APL", "APM", "APN", "APO", "APP", "APQ", "APR", "APS",
+    "APT", "APU", "APV", "APW", "APX", "APY", "APZ", "AQA", "AQB", "AQC",
+    "AQD", "AQE", "AQF", "AQG", "AQH", "AQI", "AQJ", "AQK", "AQL", "AQM",
+    "AQN", "AQO", "AQP", "AQQ", "AQR", "AQS", "AQT", "AQU", "AQV", "AQW",
+    "AQX", "AQY", "AQZ", "ARA", "ARB", "ARC", "ARD", "ARE", "ARF", "ARG",
+    "ARH", "ARI", "ARJ", "ARK", "ARL", "ARM", "ARN", "ARO", "ARP", "ARQ",
+    "ARR", "ARS", "ART", "ARU", "ARV", "ARW", "ARX", "ARY", "ARZ", "ASA",
+    "ASB", "ASC", "ASD", "ASE", "ASF", "ASG", "ASH", "ASI", "ASJ", "ASK",
+    "ASL", "ASM", "ASN", "ASO", "ASP", "ASQ", "ASR", "ASS", "AST", "ASU",
+    "ASV", "ASW", "ASX", "ASY", "ASZ", "ATA", "ATB", "ATC", "ATD", "ATE",
+    "ATF", "ATG", "ATH", "ATI", "ATJ", "ATK", "ATL", "ATM", "ATN", "ATO",
+    "ATP", "ATQ", "ATR", "ATS", "ATT", "ATU", "ATV", "ATW", "ATX", "ATY",
+    "ATZ", "AU", "AUA", "AUB", "AUC", "AUD", "AUE", "AUF", "AUG", "AUH", "AUI",
+    "AUJ", "AUK", "AUL", "AUM", "AUN", "AUO", "AUP", "AUQ", "AUR", "AUS",
+    "AUT", "AUU", "AUV", "AUW", "AUX", "AUY", "AUZ", "AV", "AVA", "AVB", "AVC",
+    "AVD", "AVE", "AVF", "AVG", "AVH", "AVI", "AVJ", "AVK", "AVL", "AVM",
+    "AVN", "AVO", "AVP", "AVQ", "AVR", "AVS", "AVT", "AVU", "AVV", "AVW",
+    "AVX", "AVY", "AVZ", "AWA", "AWB", "AWC", "AWD", "AWE", "AWF", "AWG",
+    "AWH", "AWI", "AWJ", "AWK", "AWL", "AWM", "AWN", "AWO", "AWP", "AWQ",
+    "AWR", "AWS", "AWT", "AWU", "AWV", "AWW", "AWX", "AWY", "AWZ", "AXA",
+    "AXB", "AXC", "AXD", "AXE", "AXF", "AXG", "AXH", "AXI", "AXJ", "AXK",
+    "AXL", "AXM", "AXN", "AXO", "AXP", "AXQ", "AXR", "AXS", "AXU", "BA", "BC",
+    "BD", "BE", "BH", "BM", "BN", "BO", "BR", "BT", "BTP", "BW", "CAS", "CAT",
+    "CAU", "CAV", "CAW", "CAX", "CAY", "CAZ", "CBA", "CBB", "CD", "CEC", "CED",
+    "CFE", "CFF", "CFO", "CG", "CH", "CK", "CKN", "CM", "CMR", "CN", "CNO",
+    "COF", "CP", "CR", "CRN", "CS", "CST", "CT", "CU", "CV", "CW", "CZ", "DA",
+    "DAN", "DB", "DI", "DL", "DM", "DQ", "DR", "EA", "EB", "ED", "EE", "EEP",
+    "EI", "EN", "EQ", "ER", "ERN", "ET", "EX", "FC", "FF", "FI", "FLW", "FN",
+    "FO", "FS", "FT", "FV", "FX", "GA", "GC", "GD", "GDN", "GN", "HS", "HWB",
+    "IA", "IB", "ICA", "ICE", "ICO", "II", "IL", "INB", "INN", "INO", "IP",
+    "IS", "IT", "IV", "JB", "JE", "LA", "LAN", "LAR", "LB", "LC", "LI", "LO",
+    "LRC", "LS", "MA", "MB", "MF", "MG", "MH", "MR", "MRN", "MS", "MSS", "MWB",
+    "NA", "NF", "OH", "OI", "ON", "OP", "OR", "PB", "PC", "PD", "PE", "PF",
+    "PI", "PK", "PL", "POR", "PP", "PQ", "PR", "PS", "PW", "PY", "RA", "RC",
+    "RCN", "RE", "REN", "RF", "RR", "RT", "SA", "SB", "SD", "SE", "SEA", "SF",
+    "SH", "SI", "SM", "SN", "SP", "SQ", "SRN", "SS", "STA", "SW", "SZ", "TB",
+    "TCR", "TE", "TF", "TI", "TIN", "TL", "TN", "TP", "UAR", "UC", "UCN", "UN",
+    "UO", "URI", "VA", "VC", "VGR", "VM", "VN", "VON", "VOR", "VP", "VR", "VS",
+    "VT", "VV", "WE", "WM", "WN", "WR", "WS", "WY", "XA", "XC", "XP", "ZZZ",
+]);
+/** Membership lookup for {@link OBJECT_SCHEME_CODES}. */
+const OBJECT_SCHEME_CODES_SET = new Set(OBJECT_SCHEME_CODES);
+
+;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/codelists/icd.js
+/**
+ * GENERATED FILE — do not edit by hand.
+ *
+ * Source:  ConnectingEurope/eInvoicing-EN16931
+ *          ubl/schematron/codelist/EN16931-UBL-codes.sch
+ * Ref:     validation-1.3.16
+ * Lists:   BR-CL-10 (ISO 6523 ICD)
+ * Emitted: 2026-08-10 by scripts/build-codelists.mjs
+ *
+ * This is the same artefact the KoSIT validator evaluates, so a BR-CL finding
+ * here and a BR-CL finding from KoSIT are drawn from one source of truth.
+ * Regenerate with: node scripts/build-codelists.mjs
+ */
+/**
+ * ISO 6523 International Code Designator scheme identifiers.
+ *
+ * One list, four rules, because EN 16931 uses the same registry everywhere
+ * an organisation or a thing is identified by a scheme rather than by a
+ * name: BR-CL-10 (`cac:PartyIdentification/cbc:ID/@schemeID` — BT-29
+ * seller, BT-46 buyer, BT-60 payee), BR-CL-11 (`cac:PartyLegalEntity/
+ * cbc:CompanyID/@schemeID` — BT-30, BT-47, BT-61), BR-CL-21
+ * (`cac:StandardItemIdentification` — BT-157-1) and BR-CL-26
+ * (`cac:DeliveryLocation/cbc:ID` — BT-71). The schematron carries a
+ * byte-identical literal in all four, and this script asserts that rather
+ * than assuming it.
+ *
+ * Do not confuse it with the CEF EAS list (BR-CL-25, `EAS_SCHEME_CODES`),
+ * which is a narrower list for *routing* addresses: `0088` is a valid ICD
+ * and a valid EAS code, `0060` is a valid ICD and not an EAS code.
+ *
+ * 243 codes.
+ */
+const ICD_SCHEME_CODES = Object.freeze([
+    "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009", "0010",
+    "0011", "0012", "0013", "0014", "0015", "0016", "0017", "0018", "0019",
+    "0020", "0021", "0022", "0023", "0024", "0025", "0026", "0027", "0028",
+    "0029", "0030", "0031", "0032", "0033", "0034", "0035", "0036", "0037",
+    "0038", "0039", "0040", "0041", "0042", "0043", "0044", "0045", "0046",
+    "0047", "0048", "0049", "0050", "0051", "0052", "0053", "0054", "0055",
+    "0056", "0057", "0058", "0059", "0060", "0061", "0062", "0063", "0064",
+    "0065", "0066", "0067", "0068", "0069", "0070", "0071", "0072", "0073",
+    "0074", "0075", "0076", "0077", "0078", "0079", "0080", "0081", "0082",
+    "0083", "0084", "0085", "0086", "0087", "0088", "0089", "0090", "0091",
+    "0093", "0094", "0095", "0096", "0097", "0098", "0099", "0100", "0101",
+    "0102", "0104", "0105", "0106", "0107", "0108", "0109", "0110", "0111",
+    "0112", "0113", "0114", "0115", "0116", "0117", "0118", "0119", "0120",
+    "0121", "0122", "0123", "0124", "0125", "0126", "0127", "0128", "0129",
+    "0130", "0131", "0132", "0133", "0134", "0135", "0136", "0137", "0138",
+    "0139", "0140", "0141", "0142", "0143", "0144", "0145", "0146", "0147",
+    "0148", "0149", "0150", "0151", "0152", "0153", "0154", "0155", "0156",
+    "0157", "0158", "0159", "0160", "0161", "0162", "0163", "0164", "0165",
+    "0166", "0167", "0168", "0169", "0170", "0171", "0172", "0173", "0174",
+    "0175", "0176", "0177", "0178", "0179", "0180", "0183", "0184", "0185",
+    "0186", "0187", "0188", "0189", "0190", "0191", "0192", "0193", "0194",
+    "0195", "0196", "0197", "0198", "0199", "0200", "0201", "0202", "0203",
+    "0204", "0205", "0206", "0207", "0208", "0209", "0210", "0211", "0212",
+    "0213", "0214", "0215", "0216", "0217", "0218", "0219", "0220", "0221",
+    "0222", "0223", "0224", "0225", "0226", "0227", "0228", "0229", "0230",
+    "0231", "0232", "0233", "0234", "0235", "0236", "0237", "0238", "0239",
+    "0240", "0241", "0242", "0243", "0244", "0245", "0246", "0247", "0248",
+]);
+/** Membership lookup for {@link ICD_SCHEME_CODES}. */
+const ICD_SCHEME_CODES_SET = new Set(ICD_SCHEME_CODES);
+
+;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/codelists/item-classification.js
+/**
+ * GENERATED FILE — do not edit by hand.
+ *
+ * Source:  ConnectingEurope/eInvoicing-EN16931
+ *          ubl/schematron/codelist/EN16931-UBL-codes.sch
+ * Ref:     validation-1.3.16
+ * Lists:   BR-CL-13 (UNTDID 7143)
+ * Emitted: 2026-08-10 by scripts/build-codelists.mjs
+ *
+ * This is the same artefact the KoSIT validator evaluates, so a BR-CL finding
+ * here and a BR-CL finding from KoSIT are drawn from one source of truth.
+ * Regenerate with: node scripts/build-codelists.mjs
+ */
+/**
+ * Item classification scheme identifiers (BT-158-1), admitted by BR-CL-13.
+ *
+ * The code names the classification system the BT-158 value is drawn from,
+ * so a receiver can tell a CPV code from a UNSPSC code from a customs
+ * tariff heading. Common values: `ST` UNSPSC, `SRV` GPC, `HS` Harmonised
+ * System, `TSP` CPV, `MP` product/service identification number.
+ *
+ * 185 codes.
+ */
+const ITEM_CLASSIFICATION_SCHEME_CODES = Object.freeze([
+    "AA", "AB", "AC", "AD", "AE", "AF", "AG", "AH", "AI", "AJ", "AK", "AL",
+    "AM", "AN", "AO", "AP", "AQ", "AR", "AS", "AT", "AU", "AV", "AW", "AX",
+    "AY", "AZ", "BA", "BB", "BC", "BD", "BE", "BF", "BG", "BH", "BI", "BJ",
+    "BK", "BL", "BM", "BN", "BO", "BP", "BQ", "BR", "BS", "BT", "BU", "BV",
+    "BW", "BX", "BY", "BZ", "CC", "CG", "CL", "CR", "CV", "DR", "DW", "EC",
+    "EF", "EMD", "EN", "FS", "GB", "GN", "GMN", "GS", "HS", "IB", "IN", "IS",
+    "IT", "IZ", "MA", "MF", "MN", "MP", "NB", "ON", "PD", "PL", "PO", "PPI",
+    "PV", "QS", "RC", "RN", "RU", "RY", "SA", "SG", "SK", "SN", "SRS", "SRT",
+    "SRU", "SRV", "SRW", "SRX", "SRY", "SRZ", "SS", "SSA", "SSB", "SSC", "SSD",
+    "SSE", "SSF", "SSG", "SSH", "SSI", "SSJ", "SSK", "SSL", "SSM", "SSN",
+    "SSO", "SSP", "SSQ", "SSR", "SSS", "SST", "SSU", "SSV", "SSW", "SSX",
+    "SSY", "SSZ", "ST", "STA", "STB", "STC", "STD", "STE", "STF", "STG", "STH",
+    "STI", "STJ", "STK", "STL", "STM", "STN", "STO", "STP", "STQ", "STR",
+    "STS", "STT", "STU", "STV", "STW", "STX", "STY", "STZ", "SUA", "SUB",
+    "SUC", "SUD", "SUE", "SUF", "SUG", "SUH", "SUI", "SUJ", "SUK", "SUL",
+    "SUM", "TG", "TSN", "TSO", "TSP", "TSQ", "TSR", "TSS", "TST", "TSU", "UA",
+    "UP", "VN", "VP", "VS", "VX", "ZZZ",
+]);
+/** Membership lookup for {@link ITEM_CLASSIFICATION_SCHEME_CODES}. */
+const ITEM_CLASSIFICATION_SCHEME_CODES_SET = new Set(ITEM_CLASSIFICATION_SCHEME_CODES);
+
+;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/codelists/vatex.js
+/**
+ * GENERATED FILE — do not edit by hand.
+ *
+ * Source:  ConnectingEurope/eInvoicing-EN16931
+ *          ubl/schematron/codelist/EN16931-UBL-codes.sch
+ * Ref:     validation-1.3.16
+ * Lists:   BR-CL-22 (CEF VATEX)
+ * Emitted: 2026-08-10 by scripts/build-codelists.mjs
+ *
+ * This is the same artefact the KoSIT validator evaluates, so a BR-CL finding
+ * here and a BR-CL finding from KoSIT are drawn from one source of truth.
+ * Regenerate with: node scripts/build-codelists.mjs
+ */
+/**
+ * VAT exemption reason codes (BT-121), admitted by BR-CL-22.
+ *
+ * Each code names the article of Directive 2006/112/EC (or a national
+ * provision) the exemption rests on — `VATEX-EU-132-1I` for education,
+ * `VATEX-EU-AE` for reverse charge, `VATEX-EU-IC` for an intra-community
+ * supply. Supplying the code alongside the BT-120 text is what makes an
+ * exemption machine-checkable rather than merely stated.
+ *
+ * 88 codes.
+ */
+const VATEX_CODES = Object.freeze([
+    "VATEX-EU-79-C", "VATEX-EU-132", "VATEX-EU-132-1A", "VATEX-EU-132-1B",
+    "VATEX-EU-132-1C", "VATEX-EU-132-1D", "VATEX-EU-132-1E", "VATEX-EU-132-1F",
+    "VATEX-EU-132-1G", "VATEX-EU-132-1H", "VATEX-EU-132-1I", "VATEX-EU-132-1J",
+    "VATEX-EU-132-1K", "VATEX-EU-132-1L", "VATEX-EU-132-1M", "VATEX-EU-132-1N",
+    "VATEX-EU-132-1O", "VATEX-EU-132-1P", "VATEX-EU-132-1Q", "VATEX-EU-135-1",
+    "VATEX-EU-143", "VATEX-EU-143-1A", "VATEX-EU-143-1B", "VATEX-EU-143-1C",
+    "VATEX-EU-143-1D", "VATEX-EU-143-1E", "VATEX-EU-143-1F",
+    "VATEX-EU-143-1FA", "VATEX-EU-143-1G", "VATEX-EU-143-1H",
+    "VATEX-EU-143-1I", "VATEX-EU-143-1J", "VATEX-EU-143-1K", "VATEX-EU-143-1L",
+    "VATEX-EU-144", "VATEX-EU-146-1E", "VATEX-EU-159", "VATEX-EU-309",
+    "VATEX-EU-148", "VATEX-EU-148-A", "VATEX-EU-148-B", "VATEX-EU-148-C",
+    "VATEX-EU-148-D", "VATEX-EU-148-E", "VATEX-EU-148-F", "VATEX-EU-148-G",
+    "VATEX-EU-151", "VATEX-EU-151-1A", "VATEX-EU-151-1AA", "VATEX-EU-151-1B",
+    "VATEX-EU-151-1C", "VATEX-EU-151-1D", "VATEX-EU-151-1E", "VATEX-EU-G",
+    "VATEX-EU-O", "VATEX-EU-IC", "VATEX-EU-AE", "VATEX-EU-D", "VATEX-EU-F",
+    "VATEX-EU-I", "VATEX-EU-J", "VATEX-FR-FRANCHISE", "VATEX-FR-CNWVAT",
+    "VATEX-EU-153", "VATEX-FR-CGI261-1", "VATEX-FR-CGI261-2",
+    "VATEX-FR-CGI261-3", "VATEX-FR-CGI261-4", "VATEX-FR-CGI261-5",
+    "VATEX-FR-CGI261-7", "VATEX-FR-CGI261-8", "VATEX-FR-CGI261A",
+    "VATEX-FR-CGI261B", "VATEX-FR-CGI261C-1", "VATEX-FR-CGI261C-2",
+    "VATEX-FR-CGI261C-3", "VATEX-FR-CGI261D-1", "VATEX-FR-CGI261D-1BIS",
+    "VATEX-FR-CGI261D-2", "VATEX-FR-CGI261D-3", "VATEX-FR-CGI261D-4",
+    "VATEX-FR-CGI261E-1", "VATEX-FR-CGI261E-2", "VATEX-FR-CGI277A",
+    "VATEX-FR-CGI275", "VATEX-FR-298SEXDECIESA", "VATEX-FR-CGI295",
+    "VATEX-FR-AE",
+]);
+/** Membership lookup for {@link VATEX_CODES}. */
+const VATEX_CODES_SET = new Set(VATEX_CODES);
+
+;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/codelists/mime.js
+/**
+ * GENERATED FILE — do not edit by hand.
+ *
+ * Source:  ConnectingEurope/eInvoicing-EN16931
+ *          ubl/schematron/codelist/EN16931-UBL-codes.sch
+ * Ref:     validation-1.3.16
+ * Lists:   BR-CL-24 (MIMEMediaType, EN 16931 restriction)
+ * Emitted: 2026-08-10 by scripts/build-codelists.mjs
+ *
+ * This is the same artefact the KoSIT validator evaluates, so a BR-CL finding
+ * here and a BR-CL finding from KoSIT are drawn from one source of truth.
+ * Regenerate with: node scripts/build-codelists.mjs
+ */
+/**
+ * Mime codes admitted by BR-CL-24 for an embedded attachment (BT-125-1).
+ *
+ * Six values, and the shortness is deliberate: an invoice attachment has to
+ * be something a receiving system can open without executing it, years
+ * later, without the sender's software. Anything outside this list —
+ * `application/zip`, `application/msword`, `image/svg+xml` — is rejected
+ * however legitimate the file is.
+ *
+ * 6 codes.
+ */
+const MIME_CODES = Object.freeze([
+    "application/pdf", "image/png", "image/jpeg", "text/csv",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.oasis.opendocument.spreadsheet",
+]);
+/** Membership lookup for {@link MIME_CODES}. */
+const MIME_CODES_SET = new Set(MIME_CODES);
+
+;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/rules-references.js
+
+
+
+/**
+ * References, parties, periods and the second currency.
+ *
+ * This family covers the terms that were added to `InvoiceInput` in wave B and
+ * had no rules until now: the payee (BG-10) and tax representative (BG-11), the
+ * preceding invoice references (BG-3), the supporting documents (BG-24), the
+ * item's own identifiers and attributes (BT-157, BT-158, BG-32), the two
+ * invoicing periods (BG-14 and BG-26), and the VAT accounting currency pair
+ * (BT-6 / BT-111). What ties them together is that all of them are *optional
+ * groups that stop being optional once you open them*: EN 16931 is content to
+ * let you omit a payee, and merciless about a payee that says nothing useful.
+ * A half-filled group is worse than an absent one, because the receiver has to
+ * decide whether the missing half is an omission or a statement.
+ *
+ * Rule texts from `ubl/schematron/abstract/EN16931-model.sch` and
+ * `ubl/schematron/UBL/EN16931-UBL-model.sch`; code lists from
+ * `ubl/schematron/codelist/EN16931-UBL-codes.sch`.
+ * ConnectingEurope/eInvoicing-EN16931 @ validation-1.3.16.
+ *
+ * ---
+ *
+ * BR-01 (an invoice shall have a specification identifier, BT-24) is
+ * deliberately NOT implemented here.
+ *
+ * The rule is real and it is the first thing every validator checks — BT-24 is
+ * what tells the receiver which CIUS the document claims to follow, and a
+ * document without it is not an EN 16931 invoice at all. But there is nothing
+ * in this model to check: `generateXRechnungUBL` writes BT-24 from
+ * `CUSTOMIZATION_IDS[profile]` on every document it emits, and the only way a
+ * caller can influence it is `GenerateOptions.customizationId`, which is a
+ * generation-time override that `validateInput` never sees. A rule here would
+ * either never fire or would fire on an input field that does not exist. It
+ * belongs to a future document-validation entry point, which reads the XML
+ * rather than the input model. See CHANGELOG, "Deferred".
+ */
+/**
+ * Case handling, mirroring `rules-codelists.ts`.
+ *
+ * Deliberately re-declared rather than imported: the two files are separate
+ * rule families and a shared private helper between them would make one
+ * family's message wording depend on the other's. `normalise` trims and
+ * nothing else, because the schematron compares element content literally
+ * after `normalize-space`.
+ */
+const normalise = (value) => value.trim();
+const wrongCaseHint = (value, set) => set.has(value.trim().toUpperCase()) && value.trim() !== value.trim().toUpperCase()
+    ? ` The upper-case form "${value.trim().toUpperCase()}" *is* in the list — the code list is case-sensitive and the schematron compares the element content literally, so lower-case fails.`
+    : "";
+/** ISO 6523 ICD codes worth naming, so a fix is actionable without the spec. */
+const COMMON_ICD = '"0088" GLN, "0060" D-U-N-S, "0037" Finnish OVT, "0106" Dutch KvK/OIN, "0198" Danish CVR, "0204" German Leitweg-ID, "0002" French SIRENE';
+/**
+ * BR-51 counts Unicode code points after XPath normalize-space(). Both
+ * bindings cap BT-87 at ten characters. Only the CII binding is fatal.
+ * Never include the original card data in a diagnostic.
+ */
+function cardNumberFinding(value, cii) {
+    if (!value)
+        return null;
+    const normalized = value.replace(/[ \t\r\n]+/g, " ").replace(/^ | $/g, "");
+    let length = 0;
+    for (const _ of normalized)
+        length++;
+    if (length <= 10)
+        return null;
+    return err({
+        rule: "BR-51",
+        field: "BT-87",
+        severity: cii ? "fatal" : "warning",
+        message: `The card identifier has ${length} characters. BR-51 allows at most 10 to limit exposure of card details. CII rejects longer values. UBL issues a warning.`,
+        fix: "Use only the last four digits in payment.card.primaryAccountNumber. Never include the full card number.",
+        example: '"card": { "primaryAccountNumber": "1234" }',
+        xpath: cii
+            ? "/rsm:CrossIndustryInvoice/rsm:SupplyChainTradeTransaction/ram:ApplicableHeaderTradeSettlement/ram:SpecifiedTradeSettlementPaymentMeans/ram:ApplicableTradeSettlementFinancialCard/ram:ID"
+            : "/ubl:Invoice/cac:PaymentMeans/cac:CardAccount/cbc:PrimaryAccountNumberID",
+        docsUrl: `${DOCS}/BR-51`,
+    });
+}
+/** UNTDID 1153 codes worth naming for an object identifier scheme. */
+const COMMON_OBJECT_SCHEMES = '"CT" contract number, "ON" order number, "AAJ" delivery order number, "VN" vendor order number, "MG" meter number, "IV" invoice number';
+/** The scheme identifier the EN 16931 UBL binding admits alongside the ICD list. */
+const SEPA_SCHEME = "SEPA";
+/** Absolute XPath of the nth `cac:AdditionalDocumentReference`, 1-based. */
+const additionalDocumentReferencePath = (position) => `/ubl:Invoice/cac:AdditionalDocumentReference[${position}]`;
+/**
+ * Where a BG-24 entry lands among the `cac:AdditionalDocumentReference`
+ * siblings. BT-18 shares that element and is emitted first, so a document
+ * carrying an invoiced object identifier shifts every supporting document down
+ * by one — and an XPath that ignores this points at the wrong element.
+ */
+const supportingDocumentPosition = (inv, index) => (inv.invoicedObjectIdentifier ? 1 : 0) + index + 1;
+const referenceRules = [
+    // Input only. A core document can legitimately reuse the first TaxTotal
+    // if no second total was supplied. Leave XML and Peppol to their own rules.
+    (inv, ctx) => {
+        if (ctx?.document || inv.profile === "peppol-bis-3")
+            return null;
+        const currency = inv.currency?.trim().toUpperCase();
+        if (!currency || !CURRENCY_CODES_SET.has(currency) ||
+            inv.vatAccountingCurrency?.trim().toUpperCase() !== currency)
+            return null;
+        const second = inv.taxAmountInAccountingCurrency !== undefined;
+        if (!second && inv.profile !== "xrechnung-ubl" && inv.profile !== "xrechnung-cii")
+            return null;
+        return err({
+            rule: "ATW-DUPLICATE-VAT-CURRENCY", field: "BT-6", severity: "fatal",
+            message: second
+                ? `You entered ${currency} for both the invoice and the VAT report. A second ${currency} VAT total would make this file invalid.`
+                : `You entered ${currency} twice. Only enter a VAT reporting currency if it differs from the invoice currency.`,
+            fix: "Remove vatAccountingCurrency and taxAmountInAccountingCurrency. If you report VAT in another currency, enter that currency and its VAT total instead.",
+            example: '"currency": "USD", "vatAccountingCurrency": "EUR", "taxAmountInAccountingCurrency": 20.70',
+            xpath: "/ubl:Invoice/cbc:TaxCurrencyCode",
+            docsUrl: "https://github.com/attestwire/en16931#erpnext",
+        });
+    },
+    (inv, ctx) => {
+        const code = inv.payment?.meansCode;
+        if (ctx?.document || (code !== "58" && code !== "59"))
+            return null;
+        const currency = inv.currency?.trim().toUpperCase();
+        if (!currency || currency === "EUR" || !CURRENCY_CODES_SET.has(currency))
+            return null;
+        return err({
+            rule: "ATW-SEPA-SETTLEMENT-CURRENCY", field: "BT-81", severity: "warning",
+            message: `This invoice is in ${currency}. SEPA payments use euros. Check the agreed payment currency before you send the invoice.`,
+            fix: code === "58"
+                ? "For a standard bank transfer, use payment.meansCode 30. If the buyer will pay in euros through SEPA, keep the current code."
+                : "If the buyer will pay by SEPA direct debit in euros, keep the current code. Otherwise confirm the payment method and replace the direct debit instructions.",
+            example: '"meansCode": "' + code + '"',
+            xpath: "/ubl:Invoice/cac:PaymentMeans/cbc:PaymentMeansCode",
+            docsUrl: "https://github.com/attestwire/en16931#erpnext",
+        });
+    },
+    // BR-17: The Payee name (BT-59) shall be provided in the Invoice, if the
+    // Payee (BG-10) is different from the Seller (BG-4).
+    //
+    // The UBL binding is stronger than the prose, and this is the rule where
+    // that matters: it asserts the name exists *and* that neither the name nor
+    // the identifier equals the seller's. "Different from the seller" is not a
+    // precondition you get to decide — it is part of the test.
+    (inv) => {
+        const payee = inv.payee;
+        if (!payee)
+            return null; // BG-10 is optional
+        const out = [];
+        if (blank(payee.name)) {
+            out.push({
+                rule: "BR-17",
+                field: "BT-59",
+                severity: "fatal",
+                message: "The invoice carries a payee group (BG-10), so it must carry a payee name (BT-59). BG-10 exists for exactly one purpose: to say that the money goes somewhere other than to the seller — to a factor, a parent company, an insolvency administrator. An empty name states that redirection without naming the recipient, which is the one thing the buyer's payment run cannot act on, and which a bank will not accept as a payment instruction.",
+                fix: "Set payee.name to the legal name of the party that is to receive the payment, or remove the payee object entirely if payment goes to the seller.",
+                example: `"payee": { "name": "Factoring Nord GmbH" }`,
+                xpath: "/ubl:Invoice/cac:PayeeParty/cac:PartyName/cbc:Name",
+                docsUrl: `${DOCS}/BR-17`,
+            });
+        }
+        // The generator writes the seller's trading name (BT-28) into
+        // cac:PartyName/cbc:Name when one is given, so that — not the legal name —
+        // is what the schematron compares the payee against.
+        const sellerPartyName = normalise(inv.seller?.tradingName ?? inv.seller?.name ?? "");
+        const payeeName = normalise(payee.name ?? "");
+        if (payeeName !== "" && sellerPartyName !== "" && payeeName === sellerPartyName) {
+            out.push({
+                rule: "BR-17",
+                field: "BT-59",
+                severity: "fatal",
+                message: `The payee name (BT-59) is "${payeeName}", which is the same name the invoice carries for the seller. BG-10 may only be used when the payee differs from the seller (BG-4), and the UBL binding tests that literally: a payee whose name equals the seller's asserts a redirection of payment to the party that is already being paid. It is not merely redundant — it makes an auditor ask which of the two statements is the mistake.`,
+                fix: "Remove the payee object when payment goes to the seller. Keep it only when the receiving party genuinely differs, and set payee.name to that party's own name — note that the comparison is against seller.tradingName when you set one, because that is what lands in cac:PartyName.",
+                example: `"payee": { "name": "Factoring Nord GmbH" }`,
+                xpath: "/ubl:Invoice/cac:PayeeParty/cac:PartyName/cbc:Name",
+                docsUrl: `${DOCS}/BR-17`,
+            });
+        }
+        const payeeId = normalise(payee.identifier?.value ?? "");
+        const sellerId = normalise(inv.seller?.identifier?.value ?? "");
+        if (payeeId !== "" && sellerId !== "" && payeeId === sellerId) {
+            out.push({
+                rule: "BR-17",
+                field: "BT-60",
+                severity: "fatal",
+                message: `The payee identifier (BT-60) is "${payeeId}", which is the same identifier the invoice carries for the seller (BT-29). The UBL binding of BR-17 compares both the name and the identifier, so a payee that is distinguishable only by its label still fails: two party records sharing one GLN or one organisation number are one party, whatever they are called, and downstream reconciliation will treat them as such.`,
+                fix: "Set payee.identifier.value to the receiving party's own identifier, or drop payee.identifier and rely on the name alone. If the seller really is the recipient, remove the payee object.",
+                example: `"payee": { "name": "Factoring Nord GmbH", "identifier": { "schemeId": "0088", "value": "4304171000002" } }`,
+                xpath: "/ubl:Invoice/cac:PayeeParty/cac:PartyIdentification/cbc:ID",
+                docsUrl: `${DOCS}/BR-17`,
+            });
+        }
+        return out;
+    },
+    // BR-18: The Seller tax representative name (BT-62) shall be provided in the
+    // Invoice, if the Seller has a tax representative (BG-11).
+    (inv) => {
+        if (!inv.taxRepresentative)
+            return null; // BG-11 is optional
+        if (!blank(inv.taxRepresentative.name))
+            return null;
+        return err({
+            rule: "BR-18",
+            field: "BT-62",
+            severity: "fatal",
+            message: "The invoice carries a seller tax representative group (BG-11), so it must carry the tax representative's name (BT-62). A fiscal representative is the party that answers to the tax authority for this supply in a member state where the seller is not established — the name is what makes that liability attach to somebody. An unnamed representative leaves the VAT with nobody to account for it, which is the situation the whole group exists to prevent.",
+            fix: "Set taxRepresentative.name to the legal name of the fiscal representative, or remove the taxRepresentative object if the seller is registered directly.",
+            example: `"taxRepresentative": { "name": "Fiscal Rep France SARL", "vatId": "FR12345678901" }`,
+            xpath: "/ubl:Invoice/cac:TaxRepresentativeParty/cac:PartyName/cbc:Name",
+            docsUrl: `${DOCS}/BR-18`,
+        });
+    },
+    // BR-19: The Seller tax representative postal address (BG-12) shall be
+    // provided in the Invoice, if the Seller has a tax representative (BG-11).
+    (inv) => {
+        const rep = inv.taxRepresentative;
+        if (!rep)
+            return null;
+        if (rep.address)
+            return null;
+        return err({
+            rule: "BR-19",
+            field: "BG-12",
+            severity: "fatal",
+            message: "The invoice carries a seller tax representative group (BG-11), so it must carry the representative's postal address (BG-12). The address is not contact decoration: it is the evidence of *where* the representative is established, and therefore which tax administration the representation is effective in. A representative with no address cannot be shown to be established in the member state whose VAT is being accounted for.",
+            fix: "Set taxRepresentative.address with at least city, postalCode and countryCode — the same PostalAddress shape the seller and buyer use.",
+            example: `"taxRepresentative": { "name": "Fiscal Rep France SARL", "vatId": "FR12345678901", "address": { "city": "Lyon", "postalCode": "69001", "countryCode": "FR" } }`,
+            xpath: "/ubl:Invoice/cac:TaxRepresentativeParty/cac:PostalAddress",
+            docsUrl: `${DOCS}/BR-19`,
+        });
+    },
+    // BR-20: The Seller tax representative postal address (BG-12) shall contain
+    // a Tax representative country code (BT-69).
+    (inv) => {
+        const rep = inv.taxRepresentative;
+        if (!rep?.address)
+            return null; // BR-19 reports the absent address
+        if (!blank(rep.address.countryCode))
+            return null;
+        return err({
+            rule: "BR-20",
+            field: "BT-69",
+            severity: "fatal",
+            message: "The seller tax representative's postal address (BG-12) has no country code (BT-69). Of everything in that address, the country is the only element with legal effect: it is what identifies the member state in which the representation is registered, and so which authority's rules govern the VAT this invoice reports. A street and a city without a country name a place that the receiving system cannot resolve to a tax jurisdiction.",
+            fix: "Set taxRepresentative.address.countryCode to the ISO 3166-1 alpha-2 code of the member state where the representative is established — \"FR\", \"IT\", \"ES\" and so on. It is normally the country of the VAT identifier in taxRepresentative.vatId.",
+            example: `"address": { "city": "Lyon", "postalCode": "69001", "countryCode": "FR" }`,
+            xpath: "/ubl:Invoice/cac:TaxRepresentativeParty/cac:PostalAddress/cac:Country/cbc:IdentificationCode",
+            docsUrl: `${DOCS}/BR-20`,
+        });
+    },
+    // BR-56: Each Seller tax representative party (BG-11) shall have a Seller
+    // tax representative VAT identifier (BT-63).
+    (inv) => {
+        const rep = inv.taxRepresentative;
+        if (!rep)
+            return null;
+        if (!blank(rep.vatId))
+            return null;
+        return err({
+            rule: "BR-56",
+            field: "BT-63",
+            severity: "fatal",
+            message: "The seller tax representative (BG-11) has no VAT identifier (BT-63). The representative's VAT number is the operative field of the whole group — it is the registration under which the VAT on this supply is declared and paid, and the number the buyer's own return will quote when reclaiming input tax. The name and address identify who they are; only the VAT identifier says what they are registered as, and the UBL binding looks for it specifically under a PartyTaxScheme whose scheme is VAT.",
+            fix: "Set taxRepresentative.vatId to the representative's VAT identifier including its country prefix (\"FR12345678901\"), not to the seller's own VAT number.",
+            example: `"taxRepresentative": { "name": "Fiscal Rep France SARL", "vatId": "FR12345678901" }`,
+            xpath: "/ubl:Invoice/cac:TaxRepresentativeParty/cac:PartyTaxScheme/cbc:CompanyID",
+            docsUrl: `${DOCS}/BR-56`,
+        });
+    },
+    // BR-55: Each Preceding Invoice reference (BG-3) shall contain a Preceding
+    // Invoice reference (BT-25).
+    (inv) => {
+        const out = [];
+        for (const [index, reference] of (inv.precedingInvoices ?? []).entries()) {
+            if (!reference)
+                continue;
+            if (!blank(reference.invoiceNumber))
+                continue;
+            out.push({
+                rule: "BR-55",
+                field: "BT-25",
+                severity: "fatal",
+                message: `Preceding invoice reference ${index + 1} (BG-3) carries no invoice number (BT-25)${reference.issueDate ? `, only an issue date of "${reference.issueDate}"` : ""}. BG-3 is how a corrective or partial invoice says which document it adjusts, and the number is the only part of it that identifies one. A date alone does not: a seller who issued four invoices that day has said nothing. Without BT-25 the buyer cannot net the correction against the original, and your own VAT return cannot show which period the adjustment belongs to.`,
+                fix: "Set precedingInvoices[].invoiceNumber to the BT-1 of the invoice being corrected or referenced, exactly as it was issued. Add issueDate (BT-26) alongside it when your numbering is not unique across years.",
+                example: `"precedingInvoices": [{ "invoiceNumber": "2026-000141", "issueDate": "2026-07-31" }]`,
+                xpath: `/ubl:Invoice/cac:BillingReference[${index + 1}]/cac:InvoiceDocumentReference/cbc:ID`,
+                docsUrl: `${DOCS}/BR-55`,
+            });
+        }
+        return out;
+    },
+    // BR-52: Each Additional supporting document (BG-24) shall contain a
+    // Supporting document reference (BT-122).
+    (inv, ctx) => {
+        // documentRules checks every CII reference directly, including BT-17/18.
+        if (ctx?.document?.root.local === "CrossIndustryInvoice")
+            return null;
+        const out = [];
+        for (const [index, doc] of (inv.supportingDocuments ?? []).entries()) {
+            if (!doc)
+                continue;
+            if (!blank(doc.reference))
+                continue;
+            const position = supportingDocumentPosition(inv, index);
+            out.push({
+                rule: "BR-52",
+                field: "BT-122",
+                severity: "fatal",
+                message: `Supporting document ${index + 1} (BG-24) has no supporting document reference (BT-122)${doc.attachment?.filename ? `, although it does carry the attachment "${doc.attachment.filename}"` : ""}. BT-122 is the identifier the attachment is filed under — a timesheet number, a delivery note number, a contract reference — and it is what lets a reviewer years later connect the file to the thing it evidences. An attachment with a filename and no reference is a document nobody can cite.`,
+                fix: "Set supportingDocuments[].reference to the identifier of the document you are attaching or pointing at. Use description (BT-123) for the human-readable label, not for the reference.",
+                example: `"supportingDocuments": [{ "reference": "TS-2026-07", "description": "Timesheet July 2026" }]`,
+                xpath: `${additionalDocumentReferencePath(position)}/cbc:ID`,
+                docsUrl: `${DOCS}/BR-52`,
+            });
+        }
+        return out;
+    },
+    // Imported XML is checked on the source tree, including later accounts.
+    (inv, ctx) => {
+        if (ctx?.document)
+            return null;
+        const cii = ctx?.syntax ? ctx.syntax === "cii" :
+            inv.profile === "xrechnung-cii" || inv.profile === "facturx-en16931";
+        return cardNumberFinding(inv.payment?.card?.primaryAccountNumber, cii);
+    },
+    // BR-54: Each Item attribute (BG-32) shall contain an Item attribute name
+    // (BT-160) and an Item attribute value (BT-161).
+    (inv) => {
+        const out = [];
+        for (const [lineIndex, line] of linesOf(inv).entries()) {
+            for (const [attrIndex, attribute] of (line?.itemAttributes ?? []).entries()) {
+                if (!attribute)
+                    continue;
+                const nameMissing = blank(attribute.name);
+                const valueMissing = blank(attribute.value);
+                if (!nameMissing && !valueMissing)
+                    continue;
+                const missing = nameMissing && valueMissing
+                    ? "neither a name (BT-160) nor a value (BT-161)"
+                    : nameMissing
+                        ? `no name (BT-160) — only the value "${normalise(attribute.value)}"`
+                        : `no value (BT-161) — only the name "${normalise(attribute.name)}"`;
+                out.push({
+                    rule: "BR-54",
+                    field: ["BT-160", "BT-161"],
+                    severity: "fatal",
+                    message: `Item attribute ${attrIndex + 1} on line ${lineIndex + 1} has ${missing}. BG-32 is a name/value pair and EN 16931 requires both halves, because half a pair carries no information at all: a value with no name is a number nobody can interpret, and a name with no value is a question. These attributes are what a buyer's catalogue matching reads to confirm that the thing invoiced is the thing ordered — colour, capacity, licence term — so an unmatched half silently breaks that check rather than failing it visibly.`,
+                    fix: "Give every entry in line.itemAttributes both a name and a value, or drop the entry. Put unstructured detail in line.longDescription (BT-154) instead.",
+                    example: `"itemAttributes": [{ "name": "Farbe", "value": "anthrazit" }]`,
+                    xpath: `/ubl:Invoice/cac:InvoiceLine[${lineIndex + 1}]/cac:Item/cac:AdditionalItemProperty[${attrIndex + 1}]/cbc:Name`,
+                    docsUrl: `${DOCS}/BR-54`,
+                });
+            }
+        }
+        return out;
+    },
+    // BR-64: The Item standard identifier (BT-157) shall have a Scheme
+    // identifier.
+    (inv) => {
+        const out = [];
+        for (const [index, line] of linesOf(inv).entries()) {
+            const standard = line?.standardItemId;
+            if (!standard)
+                continue;
+            if (blank(standard.value))
+                continue; // nothing is emitted for an empty id
+            if (!blank(standard.schemeId))
+                continue;
+            out.push({
+                rule: "BR-64",
+                field: "BT-157",
+                severity: "fatal",
+                message: `Line ${index + 1} carries an item standard identifier (BT-157) of "${normalise(standard.value)}" with no scheme identifier (BT-157-1). A standard identifier is only "standard" relative to a registry: the same digits can be a GTIN, a national article number or a manufacturer's own code, and the receiver has no way to look the item up — or to detect that it has looked up the wrong one — without being told which registry to ask. EN 16931 therefore makes the scheme mandatory whenever the identifier is present, and the UBL binding asserts the @schemeID attribute directly.`,
+                fix: `Set line.standardItemId.schemeId to the ISO 6523 ICD code of the registry — "0160" for a GTIN, "0088" for a GLN-based article number. Use line.sellerItemId (BT-155) or line.buyerItemId (BT-156) instead if the code is your own rather than a registered one.`,
+                example: `"standardItemId": { "schemeId": "0160", "value": "04012345678901" }`,
+                xpath: `/ubl:Invoice/cac:InvoiceLine[${index + 1}]/cac:Item/cac:StandardItemIdentification/cbc:ID/@schemeID`,
+                docsUrl: `${DOCS}/BR-64`,
+            });
+        }
+        return out;
+    },
+    // BR-65: The Item classification identifier (BT-158) shall have a Scheme
+    // identifier.
+    (inv) => {
+        const out = [];
+        for (const [lineIndex, line] of linesOf(inv).entries()) {
+            for (const [classIndex, classification] of (line?.itemClassifications ?? []).entries()) {
+                if (!classification)
+                    continue;
+                if (blank(classification.code))
+                    continue;
+                if (!blank(classification.schemeId))
+                    continue;
+                out.push({
+                    rule: "BR-65",
+                    field: "BT-158",
+                    severity: "fatal",
+                    message: `Classification ${classIndex + 1} on line ${lineIndex + 1} carries an item classification identifier (BT-158) of "${normalise(classification.code)}" with no scheme identifier (BT-158-1). Classification codes are not self-describing and they collide freely across systems — a bare "43211508" is a UNSPSC commodity to one reader and a customs heading to another. The scheme is what makes the code resolvable, and it is what a buyer's spend-analysis or a customs declaration reads before the code itself.`,
+                    fix: `Set line.itemClassifications[].schemeId to the UNTDID 7143 code of the classification system — "HS" harmonised system, "MP" product/service identification number, "SRV" GS1 product classification, "ZZZ" mutually defined. Add schemeVersion (BT-158-2) when the system is versioned.`,
+                    example: `"itemClassifications": [{ "code": "43211508", "schemeId": "MP" }]`,
+                    xpath: `/ubl:Invoice/cac:InvoiceLine[${lineIndex + 1}]/cac:Item/cac:CommodityClassification[${classIndex + 1}]/cbc:ItemClassificationCode/@listID`,
+                    docsUrl: `${DOCS}/BR-65`,
+                });
+            }
+        }
+        return out;
+    },
+    // BR-CO-19: If Invoicing period (BG-14) is used, the Invoicing period start
+    // date (BT-73) or the Invoicing period end date (BT-74) shall be filled, or
+    // both.
+    //
+    // The UBL binding adds an escape the abstract rule does not have: a period
+    // carrying only a DescriptionCode (BT-8) and no dates satisfies it, because
+    // that is how the tax point date code is bound in UBL — it has nowhere else
+    // to live but cac:InvoicePeriod.
+    (inv) => {
+        const period = inv.invoicingPeriod;
+        if (!period)
+            return null; // BG-14 is optional
+        if (!blank(period.startDate) || !blank(period.endDate))
+            return null;
+        if (!blank(period.descriptionCode))
+            return null; // the BT-8-only form is legal
+        return err({
+            rule: "BR-CO-19",
+            field: "BG-14",
+            severity: "fatal",
+            message: "The invoice carries an invoicing period (BG-14) with neither a start date (BT-73), an end date (BT-74) nor a tax point date code (BT-8). An empty period asserts that the supply relates to a timeframe and then declines to say which — and the timeframe is what a periodic invoice is *for*: it is how the buyer accrues the cost to the right month and how both sides detect a gap or an overlap between consecutive invoices. Note that a period carrying only the description code is legal in the UBL binding, because BT-8 has nowhere else to live; a period carrying nothing at all is not.",
+            fix: "Set invoicingPeriod.startDate, invoicingPeriod.endDate, or both, as ISO dates. Remove the invoicingPeriod object entirely if the supply is a one-off with a delivery date (BT-72) rather than a period.",
+            example: `"invoicingPeriod": { "startDate": "2026-07-01", "endDate": "2026-07-31" }`,
+            xpath: "/ubl:Invoice/cac:InvoicePeriod",
+            docsUrl: `${DOCS}/BR-CO-19`,
+        });
+    },
+    // BR-29: If both Invoicing period start date (BT-73) and Invoicing period
+    // end date (BT-74) are given, the end date shall be later or equal to the
+    // start date.
+    //
+    // The schematron casts both with xs:date before comparing, so a value that
+    // is not a well-formed calendar date is a validity failure in its own right
+    // — the XPath raises rather than returning false, which is reported against
+    // this same rule id.
+    (inv, ctx) => {
+        const period = inv.invoicingPeriod;
+        if (!period)
+            return null;
+        const out = [];
+        const checkFormat = (value, field, label, setter, element) => {
+            if (blank(value))
+                return false;
+            if (isIsoDate(value))
+                return true;
+            out.push({
+                rule: "BR-29",
+                field,
+                severity: "fatal",
+                message: `The invoicing period ${label} (${field}) is "${normalise(value)}", which is not a calendar date. UBL types cbc:${element} as xs:date, so the only accepted form is YYYY-MM-DD — "31.07.2026", "07/31/2026" and "2026-07-32" are all rejected, the first two because they are the wrong syntax and the last because it names a day that does not exist. BR-29 compares the two dates by casting them with xs:date, and a cast that fails takes the whole comparison down with it rather than returning a clean false.`,
+                fix: `Set ${setter} to an ISO 8601 calendar date, zero-padded, with no time part and no timezone — "2026-07-31".`,
+                example: `"invoicingPeriod": { "startDate": "2026-07-01", "endDate": "2026-07-31" }`,
+                xpath: `/ubl:Invoice/cac:InvoicePeriod/cbc:${element}`,
+                docsUrl: `${DOCS}/BR-29`,
+                ...dateFeedback(`invoicingPeriod.${element === "StartDate" ? "startDate" : "endDate"}`, value, ctx?.document),
+            });
+            return false;
+        };
+        const startOk = checkFormat(period.startDate, "BT-73", "start date", "invoicingPeriod.startDate", "StartDate");
+        const endOk = checkFormat(period.endDate, "BT-74", "end date", "invoicingPeriod.endDate", "EndDate");
+        if (startOk && endOk && normalise(period.endDate) < normalise(period.startDate)) {
+            out.push({
+                rule: "BR-29",
+                field: ["BT-73", "BT-74"],
+                severity: "fatal",
+                message: `The invoicing period runs from "${normalise(period.startDate)}" (BT-73) to "${normalise(period.endDate)}" (BT-74), which ends before it starts. EN 16931 requires the end date to be later than or equal to the start date; equal is allowed, because a single-day period is a real thing. An inverted period is almost always two fields transposed, and it is worth catching here rather than downstream: a consumer that computes a duration from it gets a negative number and either books the accrual to the wrong period or divides by it.`,
+                fix: "Swap invoicingPeriod.startDate and invoicingPeriod.endDate, or correct whichever of the two is wrong. Use the same date in both fields for a period of one day.",
+                example: `"invoicingPeriod": { "startDate": "2026-07-01", "endDate": "2026-07-31" }`,
+                xpath: "/ubl:Invoice/cac:InvoicePeriod/cbc:EndDate",
+                docsUrl: `${DOCS}/BR-29`,
+            });
+        }
+        return out;
+    },
+    // BR-CO-20: If Invoice line period (BG-26) is used, the Invoice line period
+    // start date (BT-134) or the Invoice line period end date (BT-135) shall be
+    // filled, or both.
+    //
+    // No description-code escape here: BT-8 is a document level term, so a line
+    // period has nothing to carry but its dates.
+    (inv) => {
+        const out = [];
+        for (const [index, line] of linesOf(inv).entries()) {
+            const period = line?.period;
+            if (!period)
+                continue;
+            if (!blank(period.startDate) || !blank(period.endDate))
+                continue;
+            out.push({
+                rule: "BR-CO-20",
+                field: "BG-26",
+                severity: "fatal",
+                message: `Line ${index + 1} carries an invoice line period (BG-26) with neither a start date (BT-134) nor an end date (BT-135). Unlike the document level period (BG-14), a line period has no legal empty form: BT-8, the tax point date code that lets BG-14 exist without dates, is a document term and has no line equivalent, so a line period with no dates conveys nothing whatsoever. A line period exists to say that this line covers a different timeframe from the rest of the invoice — omit the group and the line simply inherits BG-14, which is usually what you want.`,
+                fix: "Set line.period.startDate, line.period.endDate, or both, or remove line.period so the line falls back to the document level invoicing period. Note that line.period.descriptionCode is ignored at line level.",
+                example: `"period": { "startDate": "2026-07-01", "endDate": "2026-07-15" }`,
+                xpath: `/ubl:Invoice/cac:InvoiceLine[${index + 1}]/cac:InvoicePeriod`,
+                docsUrl: `${DOCS}/BR-CO-20`,
+            });
+        }
+        return out;
+    },
+    // BR-30: If both Invoice line period start date (BT-134) and Invoice line
+    // period end date (BT-135) are given, the end date shall be later or equal
+    // to the start date. Same xs:date cast, same consequence for a malformed
+    // value, reported under this rule id.
+    (inv, ctx) => {
+        const out = [];
+        for (const [index, line] of linesOf(inv).entries()) {
+            const period = line?.period;
+            if (!period)
+                continue;
+            const checkFormat = (value, field, label, setter, element) => {
+                if (blank(value))
+                    return false;
+                if (isIsoDate(value))
+                    return true;
+                out.push({
+                    rule: "BR-30",
+                    field,
+                    severity: "fatal",
+                    message: `Line ${index + 1} has an invoice line period ${label} (${field}) of "${normalise(value)}", which is not a calendar date. UBL types cbc:${element} as xs:date and accepts nothing but YYYY-MM-DD — a local format such as "31.07.2026", a timestamp, or a syntactically fine date naming a day that does not exist are all rejected. BR-30 casts both endpoints with xs:date before comparing them, so a malformed value fails the rule before the ordering is ever evaluated.`,
+                    fix: `Set ${setter} to an ISO 8601 calendar date, zero-padded, with no time part and no timezone — "2026-07-31".`,
+                    example: `"period": { "startDate": "2026-07-01", "endDate": "2026-07-15" }`,
+                    xpath: `/ubl:Invoice/cac:InvoiceLine[${index + 1}]/cac:InvoicePeriod/cbc:${element}`,
+                    docsUrl: `${DOCS}/BR-30`,
+                    ...dateFeedback(`lines[${index}].period.${element === "StartDate" ? "startDate" : "endDate"}`, value, ctx?.document),
+                });
+                return false;
+            };
+            const startOk = checkFormat(period.startDate, "BT-134", "start date", "line.period.startDate", "StartDate");
+            const endOk = checkFormat(period.endDate, "BT-135", "end date", "line.period.endDate", "EndDate");
+            if (startOk && endOk && normalise(period.endDate) < normalise(period.startDate)) {
+                out.push({
+                    rule: "BR-30",
+                    field: ["BT-134", "BT-135"],
+                    severity: "fatal",
+                    message: `Line ${index + 1} has an invoice line period running from "${normalise(period.startDate)}" (BT-134) to "${normalise(period.endDate)}" (BT-135), which ends before it starts. The end must be later than or equal to the start; a single-day period with both dates equal is fine. Line periods are the field most often built by slicing a billing run programmatically, which is exactly the code path where an off-by-one on the boundary produces an inverted period rather than an obviously wrong one.`,
+                    fix: "Swap line.period.startDate and line.period.endDate, or correct whichever is wrong. Check the loop that generates the slice if several lines are affected.",
+                    example: `"period": { "startDate": "2026-07-01", "endDate": "2026-07-15" }`,
+                    xpath: `/ubl:Invoice/cac:InvoiceLine[${index + 1}]/cac:InvoicePeriod/cbc:EndDate`,
+                    docsUrl: `${DOCS}/BR-30`,
+                });
+            }
+        }
+        return out;
+    },
+    // BR-CO-03: Value added tax point date (BT-7) and Value added tax point date
+    // code (BT-8) are mutually exclusive.
+    (inv) => {
+        const hasDate = !blank(inv.taxPointDate);
+        const hasCode = !blank(inv.invoicingPeriod?.descriptionCode);
+        if (!hasDate || !hasCode)
+            return null;
+        return err({
+            rule: "BR-CO-03",
+            field: ["BT-7", "BT-8"],
+            severity: "fatal",
+            message: `The invoice states the VAT point both as an explicit date (BT-7 = "${normalise(inv.taxPointDate)}") and as a code (BT-8 = "${normalise(inv.invoicingPeriod.descriptionCode)}"), and EN 16931 allows only one of the two. The tax point decides which VAT period the supply falls into and which rate applies if a rate changed — so two statements of it are two potentially different answers to a question that has one. The code form delegates the answer to a rule ("the invoice date", "the actual delivery date"); the date form states it outright. Pick the one your tax treatment actually rests on.`,
+            fix: "Remove taxPointDate, or remove invoicingPeriod.descriptionCode — not both fields, one of them. Use the code when the tax point is derived by a standing rule, and the explicit date when it is not.",
+            example: `"taxPointDate": "2026-07-31"`,
+            xpath: "/ubl:Invoice/cbc:TaxPointDate",
+            docsUrl: `${DOCS}/BR-CO-03`,
+        });
+    },
+    // BR-53: If the VAT accounting currency code (BT-6) is present, then the
+    // Invoice total VAT amount in accounting currency (BT-111) shall be
+    // provided.
+    //
+    // The reverse — BT-111 with no BT-6 — is not a separate rule in the
+    // schematron, because in UBL it cannot be expressed: BR-53's test looks for a
+    // TaxTotal whose @currencyID equals the TaxCurrencyCode, and with no
+    // TaxCurrencyCode there is nothing to match against. We report it here
+    // anyway, under BR-53, because the input is meaningless and this build's
+    // generator would silently drop the amount.
+    //
+    // ⚠ BT-6 EQUAL TO BT-5 SATISFIES IT, and it did not until 0.7.3. The
+    // schematron looks for a VAT total carrying the accounting currency —
+    // `every $taxcurrency in cbc:TaxCurrencyCode satisfies exists(//cac:TaxTotal/
+    // cbc:TaxAmount[@currencyID=$taxcurrency])` — and when the two currencies are
+    // the same, BT-110 is that amount. The document then states one VAT total and
+    // needs no second one. Our reader resolves the BT-110/BT-111 ambiguity by
+    // position (the first TaxTotal is always BT-110, which is what stops a
+    // corrupt BT-110 from being read as BT-111 and silently skipping BR-CO-14),
+    // so `taxAmountInAccountingCurrency` stays undefined on such a document and
+    // BR-53 demanded a figure that was already there. Found on
+    // cen-ubl-examples/examples/sample-discount-price.xml, which declares
+    // BT-5 = BT-6 = EUR; the CEN schematron accepts it and we rejected it.
+    //
+    // Peppol forbids the equal-currency case outright (PEPPOL-EN16931-R005), so
+    // nothing here loosens a Peppol document.
+    (inv) => {
+        const currency = inv.vatAccountingCurrency;
+        const amount = inv.taxAmountInAccountingCurrency;
+        const sameCurrency = !blank(currency) &&
+            normalise(currency).toUpperCase() === normalise(inv.currency ?? "").toUpperCase();
+        if (!blank(currency) && amount === undefined && !sameCurrency) {
+            return err({
+                rule: "BR-53",
+                field: "BT-111",
+                severity: "fatal",
+                message: `The invoice declares a VAT accounting currency (BT-6 = "${normalise(currency)}"), so it must also state the invoice total VAT amount in that currency (BT-111). BT-6 exists for the case where VAT is invoiced in one currency and must be *accounted for* in another — a euro invoice from a seller who reports VAT in Polish złoty, say. Declaring the currency and omitting the amount tells the tax authority which currency the figure will be in without giving them the figure. This library cannot derive it: it depends on the exchange rate the authority prescribes for the tax point, which is not on the invoice.`,
+                fix: "Set taxAmountInAccountingCurrency to the total VAT converted at the rate your tax authority prescribes for the tax point, rounded to 2 decimals. Remove vatAccountingCurrency if VAT is accounted for in the invoice currency.",
+                example: `"vatAccountingCurrency": "PLN", "taxAmountInAccountingCurrency": 1218.45`,
+                xpath: "/ubl:Invoice/cac:TaxTotal[2]/cbc:TaxAmount",
+                docsUrl: `${DOCS}/BR-53`,
+            });
+        }
+        if (blank(currency) && amount !== undefined) {
+            return err({
+                rule: "BR-53",
+                field: "BT-6",
+                severity: "fatal",
+                message: `The invoice states a VAT amount in the accounting currency (BT-111 = ${amount}) but no VAT accounting currency code (BT-6), which leaves an amount denominated in nothing. This half of the pair is not a separate rule in the reference schematron — its BR-53 test looks for a TaxTotal whose currencyID equals BT-6, and with no BT-6 there is nothing to look for, so the omission passes silently — but it is reported here under BR-53 because the two terms are one statement. This build's generator emits the second TaxTotal only when both are present, so the amount you supplied would simply vanish from the document.`,
+                fix: "Set vatAccountingCurrency to the ISO 4217 code the VAT is accounted for in, or remove taxAmountInAccountingCurrency. Do not reuse the invoice currency here — BT-6 is only meaningful when it differs from BT-5.",
+                example: `"vatAccountingCurrency": "PLN", "taxAmountInAccountingCurrency": 1218.45`,
+                xpath: "/ubl:Invoice/cbc:TaxCurrencyCode",
+                docsUrl: `${DOCS}/BR-53`,
+            });
+        }
+        return null;
+    },
+    // BR-CL-05: Tax currency code MUST be coded using ISO code list 4217
+    // alpha-3.
+    (inv) => {
+        if (blank(inv.vatAccountingCurrency))
+            return null; // optional term
+        const code = normalise(inv.vatAccountingCurrency);
+        if (CURRENCY_CODES_SET.has(code))
+            return null;
+        return err({
+            rule: "BR-CL-05",
+            field: "BT-6",
+            severity: "fatal",
+            message: `The VAT accounting currency code (BT-6) must be an ISO 4217 alphabetic code, but "${code}" is not one.${wrongCaseHint(inv.vatAccountingCurrency, CURRENCY_CODES_SET)} It is the same list BT-5 is drawn from and it is checked just as strictly — three letters is a shape, not a membership. This code is also load-bearing beyond its own field: the generator writes it into the @currencyID of the second cac:TaxTotal, and BR-53 and BR-DEC-15 both find BT-111 by matching that attribute against this value, so a code that fails here takes those two rules down with it.`,
+            fix: `Set vatAccountingCurrency to the ISO 4217 alpha-3 code in upper case — "PLN", "SEK", "DKK", "CZK", "HUF", "RON". Use the code, never the symbol or the name, and only set the field at all when VAT is accounted for in a currency other than the invoice currency.`,
+            example: `"vatAccountingCurrency": "PLN", "taxAmountInAccountingCurrency": 1218.45`,
+            xpath: "/ubl:Invoice/cbc:TaxCurrencyCode",
+            docsUrl: `${DOCS}/BR-CL-05`,
+        });
+    },
+    // BR-DEC-15: The allowed maximum number of decimals for the Invoice total
+    // VAT amount in accounting currency (BT-111) is 2.
+    (inv) => {
+        const amount = inv.taxAmountInAccountingCurrency;
+        if (typeof amount !== "number" || !Number.isFinite(amount))
+            return null;
+        const places = decimalPlaces(amount);
+        if (places <= 2)
+            return null;
+        return err({
+            rule: "BR-DEC-15",
+            field: "BT-111",
+            severity: "fatal",
+            message: `The invoice total VAT amount in accounting currency (BT-111) is ${amount}, which carries ${places} decimals; EN 16931 allows at most 2. The limit applies to the value as serialised, and it is not cosmetic — it is what makes the figure a *statement of tax due* rather than an intermediate result. Converted amounts are where this goes wrong most often: multiplying by an exchange rate produces as many decimals as the rate has, and the rounding has to happen before the amount reaches the document, not after.`,
+            fix: "Round taxAmountInAccountingCurrency to 2 decimals yourself, using the rounding rule your tax authority prescribes for the conversion — which rounding is correct is a tax question rather than an arithmetic one, and only you know the answer. The generator will not let an over-precise value reach the XML (it writes every amount through formatAmount, which rounds half-up to 2 decimals), but that means it would silently substitute its own answer for yours, so fix the figure at source rather than relying on it.",
+            example: `"vatAccountingCurrency": "PLN", "taxAmountInAccountingCurrency": 1218.45`,
+            xpath: "/ubl:Invoice/cac:TaxTotal[2]/cbc:TaxAmount",
+            docsUrl: `${DOCS}/BR-DEC-15`,
+        });
+    },
+    // BR-DEC-16: The allowed maximum number of decimals for the Paid amount
+    // (BT-113) is 2.
+    (inv) => {
+        const amount = inv.paidAmount;
+        if (typeof amount !== "number" || !Number.isFinite(amount))
+            return null;
+        const places = decimalPlaces(amount);
+        if (places <= 2)
+            return null;
+        return err({
+            rule: "BR-DEC-16",
+            field: "BT-113",
+            severity: "fatal",
+            message: `The paid amount (BT-113) is ${amount}, which carries ${places} decimals; EN 16931 allows at most 2. BT-113 is money that has already moved — a deposit, a prepayment, a part-settlement — so it is by definition a figure some bank has already booked to the cent, and a value with more precision than that describes a payment nobody made. It also feeds BT-115 directly (BR-CO-16 derives the amount due from it), so the extra digits propagate into the one number the buyer actually pays.`,
+            fix: "Round paidAmount to 2 decimals, taking the value from the payment record rather than recomputing it from a percentage of the invoice total.",
+            example: `"paidAmount": 500.00`,
+            xpath: "/ubl:Invoice/cac:LegalMonetaryTotal/cbc:PrepaidAmount",
+            docsUrl: `${DOCS}/BR-DEC-16`,
+        });
+    },
+    // BR-DEC-17: The allowed maximum number of decimals for the Rounding amount
+    // (BT-114) is 2.
+    (inv) => {
+        const amount = inv.roundingAmount;
+        if (typeof amount !== "number" || !Number.isFinite(amount))
+            return null;
+        const places = decimalPlaces(amount);
+        if (places <= 2)
+            return null;
+        return err({
+            rule: "BR-DEC-17",
+            field: "BT-114",
+            severity: "fatal",
+            message: `The rounding amount (BT-114) is ${amount}, which carries ${places} decimals; EN 16931 allows at most 2. BT-114 is the small correction added to make the payable amount a convenient figure — a few cents up or down, or the five-cent rounding some cash regimes require — so a rounding amount that is itself unrounded is a contradiction in terms, and one that leaves BT-115 no rounder than it started. The value may be negative; only the precision is constrained.`,
+            fix: "Round roundingAmount to 2 decimals. Derive it as the difference between the rounded payable figure and BT-112 minus BT-113, rather than carrying an unrounded remainder into the field.",
+            example: `"roundingAmount": -0.03`,
+            xpath: "/ubl:Invoice/cac:LegalMonetaryTotal/cbc:PayableRoundingAmount",
+            docsUrl: `${DOCS}/BR-DEC-17`,
+        });
+    },
+    // BR-CL-06: Value added tax point date code MUST be coded using a
+    // restriction of UNTDID 2005.
+    (inv) => {
+        const code = inv.invoicingPeriod?.descriptionCode;
+        if (blank(code))
+            return null;
+        if (VAT_POINT_DATE_CODES_SET.has(normalise(code)))
+            return null;
+        return err({
+            rule: "BR-CL-06",
+            field: "BT-8",
+            severity: "fatal",
+            message: `The VAT point date code (BT-8) is "${normalise(code)}", which is not one of the ${VAT_POINT_DATE_CODES.length} codes EN 16931 admits. UNTDID 2005 is a large list of date qualifiers and the standard restricts it to exactly three: "3" the invoice date, "35" the actual delivery date, and "432" paid to date. The code is not a label for the period — it says which event determines the tax point, and therefore which VAT period and which rate the supply falls under. Anything outside the three leaves that undetermined.`,
+            fix: `Set invoicingPeriod.descriptionCode to "3" (tax point is the invoice issue date), "35" (the actual delivery date) or "432" (paid to date). If you know the tax point as a date rather than as a rule, use taxPointDate (BT-7) instead — but not both, which BR-CO-03 forbids.`,
+            example: `"invoicingPeriod": { "descriptionCode": "35" }`,
+            xpath: "/ubl:Invoice/cac:InvoicePeriod/cbc:DescriptionCode",
+            docsUrl: `${DOCS}/BR-CL-06`,
+        });
+    },
+    // BR-CL-07: Object identifier identification scheme identifier MUST be coded
+    // using a restriction of UNTDID 1153. Bound to both the document level BT-18
+    // and the line level BT-128.
+    (inv) => {
+        const out = [];
+        const check = (schemeId, field, subTerm, where, setter, xpath) => {
+            if (blank(schemeId))
+                return; // BR-CL-07 only binds cbc:ID[@schemeID]
+            const code = normalise(schemeId);
+            if (OBJECT_SCHEME_CODES_SET.has(code))
+                return;
+            out.push({
+                rule: "BR-CL-07",
+                field,
+                severity: "fatal",
+                message: `The scheme identifier on the ${where} object identifier (${subTerm}) is "${code}", which is not in the UNTDID 1153 restriction EN 16931 applies — ${OBJECT_SCHEME_CODES.length} codes, so a plausible-looking abbreviation is very unlikely to be one of them by accident. The object identifier says what the invoice is *about* when that is not a purchase order: a contract, a meter, a vehicle, a case file. Without a scheme the receiver has a string; with the wrong scheme it has a string it will confidently misinterpret.${wrongCaseHint(schemeId, OBJECT_SCHEME_CODES_SET)}`,
+                fix: `Set ${setter} to a UNTDID 1153 reference qualifier: ${COMMON_OBJECT_SCHEMES}. Omit the scheme entirely rather than inventing one — the identifier is then emitted without @schemeID, which this rule does not bind.`,
+                example: field === "BT-18"
+                    ? `"invoicedObjectIdentifier": { "schemeId": "MG", "value": "1234567890" }`
+                    : `"lines": [{ "objectIdentifier": { "schemeId": "MG", "value": "1234567890" } }]`,
+                xpath,
+                docsUrl: `${DOCS}/BR-CL-07`,
+            });
+        };
+        check(inv.invoicedObjectIdentifier?.schemeId, "BT-18", "BT-18-1", "invoiced", "invoicedObjectIdentifier.schemeId", "/ubl:Invoice/cac:AdditionalDocumentReference/cbc:ID/@schemeID");
+        for (const [index, line] of linesOf(inv).entries()) {
+            check(line?.objectIdentifier?.schemeId, "BT-128", "BT-128-1", `line ${index + 1}`, "line.objectIdentifier.schemeId", `/ubl:Invoice/cac:InvoiceLine[${index + 1}]/cac:DocumentReference/cbc:ID/@schemeID`);
+        }
+        return out;
+    },
+    // BR-CL-08: Invoiced note subject code shall be coded using UNCL4451.
+    (inv) => {
+        const code = inv.noteSubjectCode;
+        if (blank(code))
+            return null;
+        const value = normalise(code);
+        if (NOTE_SUBJECT_CODES_SET.has(value))
+            return null;
+        const lengthNote = value.length === 3
+            ? ""
+            : ` Worse, it is ${value.length} characters rather than three: the schematron only applies its test when the code embedded in the note is exactly three characters long, so a code of this length is silently ignored by KoSIT and passes validation while still being wrong. A downstream reader that parses the prefix will take "${value}" as the subject qualifier and find nothing behind it.`;
+        const emissionNote = inv.note === undefined
+            ? " Note also that this build only emits the code when a note (BT-22) is present — with no note there is nothing for it to prefix, and the code is dropped entirely."
+            : "";
+        return err({
+            rule: "BR-CL-08",
+            field: "BT-21",
+            severity: "fatal",
+            message: `The invoice note subject code (BT-21) is "${value}", which is not in UNCL 4451 (${NOTE_SUBJECT_CODES.length} codes).${lengthNote} UBL has no element for BT-21 at all: EN 16931's binding prefixes the code onto the note itself, so this library writes cbc:Note as "#${value}#" followed by your note text, and the validator parses it back out of that string.${emissionNote}${wrongCaseHint(code, NOTE_SUBJECT_CODES_SET)}`,
+            fix: `Set noteSubjectCode to a three-letter UNCL 4451 qualifier — "AAI" general information, "REG" regulatory information, "ABL" governing law, "TXD" tax declaration, "PMT" payment information, "ACB" additional information. Leave it unset if the note needs no subject; a plain note is perfectly valid.`,
+            example: `"note": "Leistungszeitraum Juli 2026", "noteSubjectCode": "AAI"`,
+            xpath: "/ubl:Invoice/cbc:Note",
+            docsUrl: `${DOCS}/BR-CL-08`,
+        });
+    },
+    // BR-CL-10: Any identifier identification scheme identifier MUST be coded
+    // using one of the ISO 6523 ICD list. Bound to cac:PartyIdentification/
+    // cbc:ID[@schemeID] — seller (BT-29-1), buyer (BT-46-1), payee (BT-60-1).
+    //
+    // The UBL binding also admits "SEPA", but only under the supplier or the
+    // payee: that is where the SEPA creditor identifier (BT-90) lives.
+    (inv, ctx) => {
+        // documentRules checks every XML identifier under its syntax binding.
+        if (ctx?.document)
+            return null;
+        const checks = [
+            {
+                value: inv.seller?.identifier?.schemeId,
+                field: "BT-29",
+                subTerm: "BT-29-1",
+                what: "seller identifier",
+                setter: "seller.identifier.schemeId",
+                xpath: "/ubl:Invoice/cac:AccountingSupplierParty/cac:Party/cac:PartyIdentification/cbc:ID/@schemeID",
+                allowSepa: true,
+            },
+            {
+                value: inv.buyer?.identifier?.schemeId,
+                field: "BT-46",
+                subTerm: "BT-46-1",
+                what: "buyer identifier",
+                setter: "buyer.identifier.schemeId",
+                xpath: "/ubl:Invoice/cac:AccountingCustomerParty/cac:Party/cac:PartyIdentification/cbc:ID/@schemeID",
+            },
+            {
+                value: inv.payee?.identifier?.schemeId,
+                field: "BT-60",
+                subTerm: "BT-60-1",
+                what: "payee identifier",
+                setter: "payee.identifier.schemeId",
+                xpath: "/ubl:Invoice/cac:PayeeParty/cac:PartyIdentification/cbc:ID/@schemeID",
+                allowSepa: true,
+            },
+        ];
+        const out = [];
+        for (const check of checks) {
+            if (blank(check.value))
+                continue;
+            const code = normalise(check.value);
+            if (ICD_SCHEME_CODES_SET.has(code) || admitsDiga(inv, ctx, code))
+                continue;
+            if (check.allowSepa && code === SEPA_SCHEME)
+                continue;
+            const sepaNote = code.toUpperCase() === SEPA_SCHEME
+                ? ` "SEPA" is admitted by the UBL binding, but only on the seller and the payee, where it carries the SEPA creditor identifier (BT-90) — and in this model that identifier belongs in payment.directDebit.creditorIdentifier, which the generator emits as its own PartyIdentification.`
+                : "";
+            out.push({
+                rule: "BR-CL-10",
+                field: check.field,
+                severity: "fatal",
+                message: `The scheme identifier on the ${check.what} (${check.subTerm}) is "${code}", which is not in the ISO 6523 ICD list (${ICD_SCHEME_CODES.length} codes).${sepaNote}${wrongCaseHint(check.value, ICD_SCHEME_CODES_SET)} A party identifier without a resolvable scheme is a number in a namespace nobody can name: the receiver cannot tell a GLN from a national organisation number from an internal customer code, and automatic party matching either fails or matches the wrong record.`,
+                fix: `Set ${check.setter} to an ISO 6523 ICD code: ${COMMON_ICD}. The ICD list is broader than the EAS list used for electronic addresses (BR-CL-25), so a valid endpoint scheme is not automatically valid here and vice versa.`,
+                example: `"identifier": { "schemeId": "0088", "value": "4304171000002" }`,
+                xpath: check.xpath,
+                docsUrl: `${DOCS}/BR-CL-10`,
+            });
+        }
+        return out;
+    },
+    // BR-CL-11: Any registration identifier identification scheme identifier
+    // MUST be coded using one of the ISO 6523 ICD list. Bound to
+    // cac:PartyLegalEntity/cbc:CompanyID[@schemeID] — seller (BT-30-1), buyer
+    // (BT-47-1), payee (BT-61-1). No "SEPA" escape on this element.
+    (inv, ctx) => {
+        if (ctx?.document)
+            return null; // Checked on each source node by documentRules.
+        const checks = [
+            {
+                value: inv.seller?.legalRegistrationSchemeId,
+                field: "BT-30",
+                subTerm: "BT-30-1",
+                what: "seller legal registration identifier",
+                setter: "seller.legalRegistrationSchemeId",
+                xpath: "/ubl:Invoice/cac:AccountingSupplierParty/cac:Party/cac:PartyLegalEntity/cbc:CompanyID/@schemeID",
+            },
+            {
+                value: inv.buyer?.legalRegistrationSchemeId,
+                field: "BT-47",
+                subTerm: "BT-47-1",
+                what: "buyer legal registration identifier",
+                setter: "buyer.legalRegistrationSchemeId",
+                xpath: "/ubl:Invoice/cac:AccountingCustomerParty/cac:Party/cac:PartyLegalEntity/cbc:CompanyID/@schemeID",
+            },
+            {
+                value: inv.payee?.legalRegistrationId?.schemeId,
+                field: "BT-61",
+                subTerm: "BT-61-1",
+                what: "payee legal registration identifier",
+                setter: "payee.legalRegistrationId.schemeId",
+                xpath: "/ubl:Invoice/cac:PayeeParty/cac:PartyLegalEntity/cbc:CompanyID/@schemeID",
+            },
+        ];
+        const out = [];
+        for (const check of checks) {
+            if (blank(check.value))
+                continue;
+            const code = normalise(check.value);
+            if (ICD_SCHEME_CODES_SET.has(code) || admitsDiga(inv, ctx, code))
+                continue;
+            out.push({
+                rule: "BR-CL-11",
+                field: check.field,
+                severity: "fatal",
+                message: `The scheme identifier on the ${check.what} (${check.subTerm}) is "${code}", which is not in the ISO 6523 ICD list.${wrongCaseHint(check.value, ICD_SCHEME_CODES_SET)} A legal registration identifier is the number a company is entered under in a commercial register, and every member state runs its own — a German HRB number, a French SIREN and a Dutch KvK number are all "the registration number" and none of them means anything without the register being named. The scheme is what names it. Note that the scheme is optional: if you cannot map your register to an ICD code, leave it unset and emit the bare number rather than guessing.`,
+                fix: `Set ${check.setter} to an ISO 6523 ICD code: ${COMMON_ICD}. Do not put the register's name here as free text — the attribute is a code, and a name fails the list test however accurate it is.`,
+                example: `"legalRegistrationId": "HRB 12345", "legalRegistrationSchemeId": "0198"`,
+                xpath: check.xpath,
+                docsUrl: `${DOCS}/BR-CL-11`,
+            });
+        }
+        return out;
+    },
+    // BR-CL-13: Item classification identifier identification scheme identifier
+    // MUST be coded using one of the UNTDID 7143 list.
+    (inv, ctx) => {
+        const out = [];
+        for (const [lineIndex, line] of linesOf(inv).entries()) {
+            for (const [classIndex, classification] of (line?.itemClassifications ?? []).entries()) {
+                if (!classification)
+                    continue;
+                if (blank(classification.schemeId))
+                    continue; // BR-65 reports absence
+                const code = normalise(classification.schemeId);
+                if (ITEM_CLASSIFICATION_SCHEME_CODES_SET.has(code) || (code === "CVD" && isXrCvd(inv, ctx)))
+                    continue;
+                out.push({
+                    rule: "BR-CL-13",
+                    field: "BT-158",
+                    severity: "fatal",
+                    message: `Classification ${classIndex + 1} on line ${lineIndex + 1} declares the scheme "${code}" (BT-158-1), which is not in UNTDID 7143 (${ITEM_CLASSIFICATION_SCHEME_CODES.length} codes).${wrongCaseHint(classification.schemeId, ITEM_CLASSIFICATION_SCHEME_CODES_SET)} The scheme is carried as @listID on cbc:ItemClassificationCode and it is what turns the code into a lookup: customs, spend analysis and product-compliance checks all branch on it before reading the code. A scheme name invented for internal use — "UNSPSC", "eCl@ss", "internal" — is exactly the kind of value that fails here while looking entirely reasonable.`,
+                    fix: `Set line.itemClassifications[].schemeId to a UNTDID 7143 code: "HS" harmonised system, "MP" product/service identification number, "SRV" GS1 product classification, "TST" test specification, "ZZZ" mutually defined. Use "ZZZ" when the classification is one you and the buyer agreed bilaterally.`,
+                    example: `"itemClassifications": [{ "code": "43211508", "schemeId": "MP" }]`,
+                    xpath: `/ubl:Invoice/cac:InvoiceLine[${lineIndex + 1}]/cac:Item/cac:CommodityClassification[${classIndex + 1}]/cbc:ItemClassificationCode/@listID`,
+                    docsUrl: `${DOCS}/BR-CL-13`,
+                });
+            }
+        }
+        return out;
+    },
+    // BR-CL-15: Country codes in an invoice MUST be coded using ISO code list
+    // 3166-1.
+    //
+    // A distinct rule id from BR-CL-14 on an identical code list, because it
+    // binds a different element: cac:OriginCountry rather than cac:Country. The
+    // two are reported separately by KoSIT and are separate docs pages here.
+    (inv) => {
+        const out = [];
+        for (const [index, line] of linesOf(inv).entries()) {
+            if (blank(line?.originCountryCode))
+                continue;
+            const code = normalise(line.originCountryCode);
+            if (COUNTRY_CODES_SET.has(code))
+                continue;
+            const greek = code.toUpperCase() === "EL"
+                ? ' "EL" is the VAT-number prefix for Greece; the country code is "GR".'
+                : "";
+            const uk = code.toUpperCase() === "UK"
+                ? ' The United Kingdom is "GB" in ISO 3166-1 — "UK" is a reserved code and is not in the list.'
+                : "";
+            out.push({
+                rule: "BR-CL-15",
+                field: "BT-159",
+                severity: "fatal",
+                message: `Line ${index + 1} declares an item country of origin (BT-159) of "${code}", which is not an ISO 3166-1 code.${greek}${uk}${wrongCaseHint(line.originCountryCode, COUNTRY_CODES_SET)} Origin is a customs and trade-preference fact, not a shipping detail: it decides duty rates, preferential-origin claims and whether the goods fall under a sanctions or safeguard measure. It is checked under its own rule id, BR-CL-15, because it binds cac:OriginCountry — the same list as BR-CL-14 on a different element, so a report can show one failing while the other passes.`,
+                fix: `Set line.originCountryCode to the two-letter ISO 3166-1 code of the country where the item was produced — not where it shipped from, which is a different fact. Omit the field when origin is not relevant to the supply, as it usually is not for services.`,
+                example: `"originCountryCode": "CN"`,
+                xpath: `/ubl:Invoice/cac:InvoiceLine[${index + 1}]/cac:Item/cac:OriginCountry/cbc:IdentificationCode`,
+                docsUrl: `${DOCS}/BR-CL-15`,
+            });
+        }
+        return out;
+    },
+    // BR-CL-21: Item standard identifier scheme identifier MUST belong to the
+    // ISO 6523 ICD code list.
+    (inv, ctx) => {
+        const out = [];
+        for (const [index, line] of linesOf(inv).entries()) {
+            const standard = line?.standardItemId;
+            if (!standard || blank(standard.schemeId))
+                continue; // BR-64 reports absence
+            const code = normalise(standard.schemeId);
+            if (ICD_SCHEME_CODES_SET.has(code) || admitsDiga(inv, ctx, code))
+                continue;
+            out.push({
+                rule: "BR-CL-21",
+                field: "BT-157",
+                severity: "fatal",
+                message: `Line ${index + 1} declares the item standard identifier scheme "${code}" (BT-157-1), which is not in the ISO 6523 ICD list.${wrongCaseHint(standard.schemeId, ICD_SCHEME_CODES_SET)} Note that the scheme here is an ICD code, not the name of the numbering system: "GTIN", "EAN" and "UPC" all fail, however unambiguous they read, because the attribute holds a registry code rather than a label. BR-64 checks that a scheme is present at all; this rule checks that the one you gave exists.`,
+                fix: `Set line.standardItemId.schemeId to the ISO 6523 ICD code of the registry — "0160" for a GTIN, "0088" for a GLN-based article number, "0060" for a D-U-N-S-based one. If your identifier is not from a registered scheme, move it to line.sellerItemId (BT-155), which needs no scheme.`,
+                example: `"standardItemId": { "schemeId": "0160", "value": "04012345678901" }`,
+                xpath: `/ubl:Invoice/cac:InvoiceLine[${index + 1}]/cac:Item/cac:StandardItemIdentification/cbc:ID/@schemeID`,
+                docsUrl: `${DOCS}/BR-CL-21`,
+            });
+        }
+        return out;
+    },
+    // BR-CL-22: Tax exemption reason code identifier scheme identifier MUST
+    // belong to the CEF VATEX code list.
+    //
+    // The schematron upper-cases the element content before testing, so this is
+    // the one code-list rule in the standard that is genuinely case-insensitive.
+    (inv, ctx) => {
+        if (ctx?.document?.root.local === "CrossIndustryInvoice")
+            return null;
+        const codes = inv.vatExemptionReasonCodes;
+        if (!codes)
+            return null;
+        const out = [];
+        for (const [category, raw] of Object.entries(codes)) {
+            if (blank(raw))
+                continue;
+            const code = normalise(raw);
+            if (VATEX_CODES_SET.has(code.toUpperCase()))
+                continue;
+            // S, Z, L and M must carry no exemption reason at all: BR-S-10, BR-Z-10,
+            // BR-AF-10 and BR-AG-10 forbid BT-120 and BT-121 on those breakdowns.
+            // Telling the caller to "correct" the code there would hand them a
+            // payload this same engine rejects under a different rule id, so the
+            // advice has to be deletion rather than substitution.
+            const reasonForbidden = category === "S" || category === "Z" || category === "L" || category === "M";
+            const forbiddingRule = category === "L" ? "BR-AF-10" : category === "M" ? "BR-AG-10" : `BR-${category}-10`;
+            const suggested = category === "AE"
+                ? "VATEX-EU-AE"
+                : category === "K"
+                    ? "VATEX-EU-IC"
+                    : category === "G"
+                        ? "VATEX-EU-G"
+                        : category === "O"
+                            ? "VATEX-EU-O"
+                            : "VATEX-EU-132-1B";
+            out.push({
+                rule: "BR-CL-22",
+                field: "BT-121",
+                severity: "fatal",
+                message: `The VAT exemption reason code (BT-121) supplied for category "${category}" is "${code}", which is not in the CEF VATEX list (${VATEX_CODES.length} codes). BT-121 is the machine-readable half of the exemption: BT-120 tells a human why no VAT was charged, and this code tells a tax administration which article of the VAT Directive the exemption rests on. Free text, a directive article written out longhand, or a national code that is not in the VATEX list will all fail. Unusually, the comparison is case-insensitive — the schematron upper-cases the value first — so case is the one thing that cannot be the problem here.`,
+                fix: reasonForbidden
+                    ? `Remove the "${category}" entry from vatExemptionReasonCodes entirely rather than correcting it. A breakdown in category ${category} must carry no exemption reason code (BT-121) and no reason text (BT-120) at all — ${forbiddingRule} forbids both — because ${category === "S"
+                        ? "a standard-rated supply is taxed, so there is no exemption to cite"
+                        : category === "Z"
+                            ? "zero rating is a rate, not an exemption: the supply is inside the VAT system and taxed at 0%"
+                            : `category ${category} charges ${category === "L" ? "IGIC in the Canary Islands" : "IPSI in Ceuta and Melilla"}, a tax actually levied on the supply, so claiming relief from it contradicts the breakdown`}. Substituting a valid VATEX code here would only trade this failure for that one. If you need to tell the buyer something about these amounts, use the invoice note (BT-22) or the line note (BT-127), which carry free text without making a VAT claim.`
+                    : `Set vatExemptionReasonCodes["${category}"] to a VATEX code — for category ${category} that is normally "${suggested}"${suggested === "VATEX-EU-132-1B"
+                        ? " or another article-specific code such as \"VATEX-EU-132-1A\", since an exempt supply is exempt under a named article"
+                        : ""}. Leave the code unset and supply only vatExemptionReasons text if none of the codes fits.`,
+                example: reasonForbidden
+                    ? `"vatExemptionReasonCodes": { }, "lines": [{ "id": "1", "description": "Beratung", "quantity": 1, "unitCode": "C62", "unitPrice": 100, "vatCategory": "${category}", "vatRate": ${category === "S" ? 19 : category === "Z" ? 0 : category === "L" ? 7 : 10} }]`
+                    : `"vatExemptionReasonCodes": { "${category}": "${suggested}" }`,
+                xpath: "/ubl:Invoice/cac:TaxTotal/cac:TaxSubtotal/cac:TaxCategory/cbc:TaxExemptionReasonCode",
+                docsUrl: `${DOCS}/BR-CL-22`,
+            });
+        }
+        return out;
+    },
+    // BR-CL-24: For Mime code in attribute use MIMEMediaType.
+    (inv, ctx) => {
+        const out = [];
+        for (const [index, doc] of (inv.supportingDocuments ?? []).entries()) {
+            const attachment = doc?.attachment;
+            if (!attachment || blank(attachment.mimeCode))
+                continue;
+            const code = normalise(attachment.mimeCode);
+            if (MIME_CODES_SET.has(code) || (code === "application/xml" && isXrExtension(inv, ctx)))
+                continue;
+            const position = supportingDocumentPosition(inv, index);
+            out.push({
+                rule: "BR-CL-24",
+                field: "BT-125",
+                severity: "fatal",
+                message: `The attachment on supporting document ${index + 1} declares the mime code "${code}" (BT-125-1), which EN 16931 does not admit. The list has exactly ${MIME_CODES.length} entries — "application/pdf", "image/png", "image/jpeg", "text/csv", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" and "application/vnd.oasis.opendocument.spreadsheet" — and the shortness is the point: an invoice attachment has to be openable by a receiver, without the sender's software, ten years from now, and without executing anything. That rules out archives (which can hide anything), word-processor formats with macro capability, and vector formats that carry script. A perfectly legitimate ZIP of evidence still fails.`,
+                fix: `Set supportingDocuments[].attachment.mimeCode to one of the six admitted values — "application/pdf" is the safe default, and converting to PDF is usually easier than arguing with a receiving portal. Use externalUri (BT-124) to point at a document you cannot embed in an accepted format.`,
+                example: `"attachment": { "filename": "timesheet.pdf", "mimeCode": "application/pdf", "content": "JVBERi0xLjQK" }`,
+                xpath: `${additionalDocumentReferencePath(position)}/cac:Attachment/cbc:EmbeddedDocumentBinaryObject/@mimeCode`,
+                docsUrl: `${DOCS}/BR-CL-24`,
+            });
+        }
+        return out;
+    },
+    // BR-CL-26: Delivery location identifier scheme identifier MUST belong to
+    // the ISO 6523 ICD code list.
+    (inv, ctx) => {
+        const schemeId = inv.deliverToLocationId?.schemeId;
+        if (blank(schemeId))
+            return null;
+        const code = normalise(schemeId);
+        if (ICD_SCHEME_CODES_SET.has(code) || admitsDiga(inv, ctx, code))
+            return null;
+        return err({
+            rule: "BR-CL-26",
+            field: "BT-71",
+            severity: "fatal",
+            message: `The scheme identifier on the deliver-to location identifier (BT-71-1) is "${code}", which is not in the ISO 6523 ICD list.${wrongCaseHint(schemeId, ICD_SCHEME_CODES_SET)} BT-71 is how an invoice names a delivery point precisely enough to be matched automatically — a warehouse door, a ward, a store — where the postal address alone is ambiguous because several locations share it. That matching is only possible if the receiver knows which registry the identifier belongs to, which is what the scheme says.`,
+            fix: `Set deliverToLocationId.schemeId to an ISO 6523 ICD code — "0088" for a GLN, which is what almost every delivery-point identifier in practice is. Drop the schemeId and keep the bare value if the identifier is one you and the buyer agreed privately.`,
+            example: `"deliverToLocationId": { "schemeId": "0088", "value": "4304171000002" }`,
+            xpath: "/ubl:Invoice/cac:Delivery/cac:DeliveryLocation/cbc:ID/@schemeID",
+            docsUrl: `${DOCS}/BR-CL-26`,
+        });
+    },
+];
+
+;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/cii-order.js
+// Selected D16B RAM sequences from CrossIndustryInvoice_ReusableAggregateBusinessInformationEntity_100pD16B.xsd.
+// Order and upper bounds only. Unknown parents are deliberately left to a full XSD validator.
+
+const sequences = new Map();
+function sequence(parents, fields) {
+    const entries = new Map(fields
+        .split(" ")
+        .map((key, index) => [key.replace(/[*]$/, ""), { index, repeat: key.endsWith("*") }]));
+    for (const parent of parents.split(" "))
+        sequences.set(parent, entries);
+}
+sequence("SpecifiedTradeProduct", "ID GlobalID SellerAssignedID BuyerAssignedID ManufacturerAssignedID Name* TradeName Description TypeCode NetWeightMeasure GrossWeightMeasure ProductGroupID* EndItemTypeCode* EndItemName* AreaDensityMeasure UseDescription* BrandName SubBrandName DrainedNetWeightMeasure VariableMeasureIndicator ColourCode ColourDescription* Designation* FormattedCancellationAnnouncedLaunchDateTime FormattedLatestProductDataChangeDateTime ApplicableProductCharacteristic* ApplicableMaterialGoodsCharacteristic* DesignatedProductClassification* IndividualTradeProductInstance* CertificationEvidenceReferenceReferencedDocument* InspectionReferenceReferencedDocument* OriginTradeCountry LinearSpatialDimension MinimumLinearSpatialDimension MaximumLinearSpatialDimension ManufacturerTradeParty PresentationSpecifiedBinaryFile* MSDSReferenceReferencedDocument AdditionalReferenceReferencedDocument* LegalRightsOwnerTradeParty BrandOwnerTradeParty IncludedReferencedProduct* InformationNote*");
+sequence("SpecifiedTradePaymentTerms", "ID FromEventCode SettlementPeriodMeasure Description* DueDateDateTime TypeCode InstructionTypeCode DirectDebitMandateID* PartialPaymentPercent PaymentMeansID* PartialPaymentAmount* ApplicableTradePaymentPenaltyTerms ApplicableTradePaymentDiscountTerms PayeeTradeParty*");
+sequence("ApplicableTradeTax", "CalculatedAmount* TypeCode ExemptionReason CalculatedRate CalculationSequenceNumeric BasisQuantity BasisAmount* UnitBasisAmount* LineTotalBasisAmount* AllowanceChargeBasisAmount* CategoryCode CurrencyCode Jurisdiction* CustomsDutyIndicator ExemptionReasonCode TaxBasisAllowanceRate TaxPointDate Type InformationAmount* CategoryName* DueDateTypeCode RateApplicablePercent SpecifiedTradeAccountingAccount* ServiceSupplyTradeCountry BuyerRepayableTaxSpecifiedTradeAccountingAccount SellerPayableTaxSpecifiedTradeAccountingAccount SellerRefundableTaxSpecifiedTradeAccountingAccount BuyerDeductibleTaxSpecifiedTradeAccountingAccount BuyerNonDeductibleTaxSpecifiedTradeAccountingAccount PlaceApplicableTradeLocation*");
+sequence("BuyerTradeParty SellerTradeParty", "ID* GlobalID* Name RoleCode* Description* SpecifiedLegalOrganization DefinedTradeContact* PostalTradeAddress URIUniversalCommunication* SpecifiedTaxRegistration* EndPointURIUniversalCommunication LogoAssociatedSpecifiedBinaryFile*");
+sequence("SpecifiedTradeSettlementPaymentMeans", "PaymentChannelCode TypeCode GuaranteeMethodCode PaymentMethodCode Information* ID* ApplicableTradeSettlementFinancialCard PayerPartyDebtorFinancialAccount PayeePartyCreditorFinancialAccount PayerSpecifiedDebtorFinancialInstitution PayeeSpecifiedCreditorFinancialInstitution");
+sequence("GuidelineSpecifiedDocumentContextParameter BusinessProcessSpecifiedDocumentContextParameter", "ID Value SpecifiedDocumentVersion");
+sequence("ApplicableHeaderTradeSettlement", "DuePayableAmount* CreditorReferenceTypeCode* CreditorReferenceType* CreditorReferenceIssuerID* CreditorReferenceID PaymentReference* TaxCurrencyCode InvoiceCurrencyCode PaymentCurrencyCode InvoiceIssuerReference InvoiceDateTime NextInvoiceDateTime* CreditReasonCode CreditReason* InvoicerTradeParty InvoiceeTradeParty PayeeTradeParty PayerTradeParty TaxApplicableTradeCurrencyExchange InvoiceApplicableTradeCurrencyExchange PaymentApplicableTradeCurrencyExchange SpecifiedTradeSettlementPaymentMeans* ApplicableTradeTax* BillingSpecifiedPeriod SpecifiedTradeAllowanceCharge* SubtotalCalculatedTradeTax* SpecifiedLogisticsServiceCharge* SpecifiedTradePaymentTerms* SpecifiedTradeSettlementHeaderMonetarySummation SpecifiedFinancialAdjustment* InvoiceReferencedDocument ProFormaInvoiceReferencedDocument LetterOfCreditReferencedDocument FactoringAgreementReferencedDocument* FactoringListReferencedDocument* PayableSpecifiedTradeAccountingAccount* ReceivableSpecifiedTradeAccountingAccount* PurchaseSpecifiedTradeAccountingAccount* SalesSpecifiedTradeAccountingAccount* SpecifiedTradeSettlementFinancialCard* SpecifiedAdvancePayment* UltimatePayeeTradeParty");
+sequence("SpecifiedLineTradeSettlement", "PaymentReference* InvoiceIssuerReference TotalAdjustmentAmount DiscountIndicator ApplicableTradeTax* BillingSpecifiedPeriod SpecifiedTradeAllowanceCharge* SubtotalCalculatedTradeTax* SpecifiedLogisticsServiceCharge* SpecifiedTradePaymentTerms* SpecifiedTradeSettlementLineMonetarySummation SpecifiedFinancialAdjustment* InvoiceReferencedDocument AdditionalReferencedDocument* PayableSpecifiedTradeAccountingAccount* ReceivableSpecifiedTradeAccountingAccount* PurchaseSpecifiedTradeAccountingAccount* SalesSpecifiedTradeAccountingAccount* SpecifiedTradeSettlementFinancialCard");
+sequence("ApplicableHeaderTradeDelivery", "RelatedSupplyChainConsignment ShipToTradeParty UltimateShipToTradeParty ShipFromTradeParty ActualDespatchSupplyChainEvent ActualPickUpSupplyChainEvent ActualDeliverySupplyChainEvent ActualReceiptSupplyChainEvent AdditionalReferencedDocument* DespatchAdviceReferencedDocument ReceivingAdviceReferencedDocument DeliveryNoteReferencedDocument ConsumptionReportReferencedDocument PreviousDeliverySupplyChainEvent* PackingListReferencedDocument");
+function sequenceError(parent) {
+    const fields = sequences.get(parent.local);
+    if (!fields)
+        return;
+    let previous = -1;
+    for (const child of parent.children) {
+        const field = fields.get(child.local);
+        if (!field ||
+            child.namespace !== CII_NAMESPACES.ram ||
+            field.index < previous ||
+            (field.index === previous && !field.repeat))
+            return child;
+        previous = field.index;
+    }
+}
+
+;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/codelists/vat-category.js
+/**
+ * GENERATED FILE — do not edit by hand.
+ *
+ * Source:  ConnectingEurope/eInvoicing-EN16931
+ *          ubl/schematron/codelist/EN16931-UBL-codes.sch
+ * Ref:     validation-1.3.16
+ * Lists:   BR-CL-17 (UNTDID 5305 (UNCL5305), EN 16931 subset)
+ * Emitted: 2026-08-10 by scripts/build-codelists.mjs
+ *
+ * This is the same artefact the KoSIT validator evaluates, so a BR-CL finding
+ * here and a BR-CL finding from KoSIT are drawn from one source of truth.
+ * Regenerate with: node scripts/build-codelists.mjs
+ */
+/**
+ * VAT category codes admitted by BR-CL-17 (BT-118) and BR-CL-18 (BT-151).
+ *
+ * Wider than this package's `VatCategory` union, which covers the seven
+ * categories the generator can express. `L` (IGIC, Canary Islands), `M`
+ * (IPSI, Ceuta/Melilla) and `B` (split payment, Italy) are legal EN 16931
+ * codes with their own BR-AF-*, BR-AG-* and BR-B-* rule families, none of
+ * which this build implements — so they pass BR-CL-17/18 and are then
+ * refused by the model's own typing.
+ *
+ * 10 codes.
+ */
+const VAT_CATEGORY_CODES = Object.freeze([
+    "AE", "L", "M", "E", "S", "Z", "G", "O", "K", "B",
+]);
+/** Membership lookup for {@link VAT_CATEGORY_CODES}. */
+const VAT_CATEGORY_CODES_SET = new Set(VAT_CATEGORY_CODES);
+
 ;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/document-rules.js
+
+
+
 
 
 // Constraints on the received XML, before the model loses cardinality and lexical forms.
@@ -71096,7 +75189,7 @@ const withinAbsoluteTolerance = (actual, expected, bounds = "exclusive") => {
 
 const document_rules_CBC = "urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2";
 const document_rules_CAC = "urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2";
-const { ram, udt, rsm } = CII_NAMESPACES;
+const { ram: document_rules_ram, udt: document_rules_udt, rsm: document_rules_rsm } = CII_NAMESPACES;
 // BR-DEX-09 uses the signed sum of third-party payments in addition to BT-113.
 function thirdPartyPayments(inv, ctx) {
     if (!ctx?.document || !isXrExtension(inv, ctx) || ctx.document.root.local !== "Invoice")
@@ -71114,9 +75207,11 @@ function thirdPartyPayments(inv, ctx) {
 function documentRules(inv, root, ctx) {
     const errors = [];
     function fail(rule, field, message, fix) {
-        errors.push({ rule, field, severity: "fatal", message, fix, docsUrl: `https://attestwire.com/rules/${rule}` });
+        const finding = { rule, field, severity: "fatal", message, fix, docsUrl: `https://attestwire.com/rules/${rule}` };
+        errors.push(finding);
+        return finding;
     }
-    const cii = root.namespace === rsm;
+    const cii = root.namespace === document_rules_rsm;
     if (!cii && root.local === "CreditNote" && firstChild(root, document_rules_CBC, "DueDate")) {
         fail("ATW-XSD-UBL-DUE-DATE", "BT-9", "A UBL 2.1 credit note cannot carry DueDate at its root.", "Move the date to PaymentMeans/PaymentDueDate on the credit note.");
     }
@@ -71129,12 +75224,12 @@ function documentRules(inv, root, ctx) {
             fail(cii ? "ATW-XSD-CII-SEQUENCE" : "ATW-XSD-UBL-STRUCTURE", field, `Repeated ${name} under ${parent.local} at line ${duplicate.line}.`, `Keep only one ${name} in this element.`);
     }
     if (cii) {
-        const header = firstChild(root, rsm, "ExchangedDocument");
-        if (!header || !firstChild(header, ram, "TypeCode")?.text.trim())
+        const header = firstChild(root, document_rules_rsm, "ExchangedDocument");
+        if (!header || !firstChild(header, document_rules_ram, "TypeCode")?.text.trim())
             fail("BR-04", "BT-3", "Missing CII document type.", "Set ram:TypeCode in rsm:ExchangedDocument.");
         if (header) {
-            singleton(header, ram, "TypeCode", "BT-3");
-            singleton(header, ram, "IssueDateTime", "BT-2");
+            singleton(header, document_rules_ram, "TypeCode", "BT-3");
+            singleton(header, document_rules_ram, "IssueDateTime", "BT-2");
         }
     }
     else {
@@ -71143,7 +75238,7 @@ function documentRules(inv, root, ctx) {
         singleton(root, document_rules_CBC, root.local === "CreditNote" ? "CreditNoteTypeCode" : "InvoiceTypeCode", "BT-3");
     }
     const network = xr || isPeppol(inv);
-    const child = (node, name) => firstChild(node, cii ? ram : document_rules_CBC, name);
+    const child = (node, name) => firstChild(node, cii ? document_rules_ram : document_rules_CBC, name);
     const values = (nodes, name) => nodes.flatMap((n) => childrenNamed(n, document_rules_CBC, name));
     const url = (uri) => {
         if (xr && !/^[a-z][a-z0-9+.-]+:/i.test(uri))
@@ -71153,18 +75248,212 @@ function documentRules(inv, root, ctx) {
         if (network && child(ref, cii ? "TypeCode" : "DocumentTypeCode")?.text !== "130")
             fail("PEPPOL-EN16931-R101", "BT-128", "The line reference is not an invoiced object.", "Use type 130 for a line object. Move supporting documents to the header.");
     };
-    function visit(node, parent) {
+    // Retain only coordinates, never the tree. Source rules run synchronously
+    // before descent, so each repeated group has its own position.
+    let current = root;
+    const report = (rule, field, message, fix, element, correction) => {
+        const finding = fail(rule, field, message, fix);
+        if (correction)
+            finding.correction = correction;
+        const { line, column, path } = element ?? current;
+        const exact = !!element || rule === "PEPPOL-EN16931-R040" || rule === "PEPPOL-EN16931-R008";
+        finding.location = { line, column, path, exact };
+    };
+    // CII BR-62/63 apply to the first communication group even when the
+    // exporter omitted URIID itself. That empty group disappears in the model.
+    if (cii) {
+        const transaction = firstChild(root, document_rules_rsm, "SupplyChainTradeTransaction");
+        const agreement = transaction && firstChild(transaction, document_rules_ram, "ApplicableHeaderTradeAgreement");
+        // D16B and Factur-X EN 16931 both require this wrapper even when it
+        // has no content. The full D16B model may differ for newer CII releases.
+        if (transaction && ctx.document?.customizationId === "urn:cen.eu:en16931:2017") {
+            const deliveries = childrenNamed(transaction, document_rules_ram, "ApplicableHeaderTradeDelivery");
+            const settlement = firstChild(transaction, document_rules_ram, "ApplicableHeaderTradeSettlement");
+            const position = deliveries[0] && transaction.children.indexOf(deliveries[0]);
+            if (deliveries.length !== 1 ||
+                (position !== undefined && ((agreement && position < transaction.children.indexOf(agreement)) ||
+                    (settlement && position > transaction.children.indexOf(settlement))))) {
+                report("ATW-XSD-CII-SEQUENCE", "BG-13", "The buyer’s system expects exactly one delivery group between the invoice agreement and settlement.", "In the export template, place one ram:ApplicableHeaderTradeDelivery before ram:ApplicableHeaderTradeSettlement. If you have no delivery details, leave the group empty.", deliveries[1] ?? deliveries[0] ?? settlement ?? transaction);
+            }
+        }
+        for (const role of ["Seller", "Buyer"]) {
+            const party = agreement && firstChild(agreement, document_rules_ram, role + "TradeParty");
+            const group = party && firstChild(party, document_rules_ram, "URIUniversalCommunication");
+            if (!group)
+                continue;
+            const uri = firstChild(group, document_rules_ram, "URIID");
+            if (uri && trimXmlSpace(attr(uri, "schemeID") ?? ""))
+                continue;
+            report(role === "Seller" ? "BR-62" : "BR-63", role === "Seller" ? "BT-34" : "BT-49", `The ${role.toLowerCase()}’s electronic address has no scheme. The receiver needs it to interpret the address.`, "Confirm the address and scheme with the party. Include both in URIID using the schemeID attribute and export again.", uri ?? group);
+        }
+    }
+    // CEN applies these counts to each UBL line, including credit lines.
+    // Count the named descendants, not their containers. A price adjustment
+    // and a line adjustment, for example, are distinct business terms.
+    function lineCardinality(line) {
+        const groups = (name) => childrenNamed(line, document_rules_CAC, name);
+        const items = groups("Item");
+        const discounts = groups("Price").flatMap(price => childrenNamed(price, document_rules_CAC, "AllowanceCharge"));
+        function once(nodes, rule, field, label, fix) {
+            const duplicate = nodes[1];
+            if (duplicate)
+                report(rule, field, `This line has more than one ${label}.`, fix, duplicate);
+        }
+        once(childrenNamed(line, document_rules_CBC, "Note"), "UBL-SR-34", "BT-127", "note", "Combine the notes for this line into one Note.");
+        once(values(groups("OrderLineReference"), "LineID"), "UBL-SR-35", "BT-132", "purchase order line reference", "Keep the matching order line ID. If the charge covers separate order lines, split it across invoice lines.");
+        once(groups("InvoicePeriod"), "UBL-SR-36", "BG-26", "billing period", "Use one InvoicePeriod per line. Put charges for separate periods on separate lines.");
+        once(values(discounts, "Amount"), "UBL-SR-37", "BT-147", "unit price discount amount", "State the total discount per unit once under Price. Check that the gross price minus the discount equals the net price.");
+        once(values(items, "Description"), "UBL-SR-50", "BT-154", "item description", "Combine the details into one Description under Item.");
+        once(groups("DocumentReference"), "UBL-SR-52", "BT-128", "document reference", "Keep one invoiced object reference on the line. Put supporting documents in the invoice header.");
+        const categories = items.flatMap(item => childrenNamed(item, document_rules_CAC, "ClassifiedTaxCategory"));
+        if (categories.length !== 1)
+            report("UBL-SR-48", "BT-151", "Each line needs exactly one VAT category.", "Check the VAT treatment. Keep one ClassifiedTaxCategory under Item.", categories[1] ?? items[0] ?? line);
+    }
+    const source = network ? sourceRules(inv, root, xr, report) : null;
+    let taxPointCode;
+    let conflictingTaxPoint = false;
+    // BR-CL-10/11 bind to source nodes. The invoice model loses repeated
+    // identifiers and cannot distinguish omitted attributes from empty ones.
+    const ancestors = [];
+    function identifierScheme(node, parent, scheme) {
+        const within = (name) => ancestors.some(a => a.namespace === (cii ? document_rules_ram : document_rules_CAC) && a.local === name);
+        const id = node.local === "ID";
+        const legal = cii
+            ? id && parent.namespace === document_rules_ram && parent.local === "SpecifiedLegalOrganization"
+            : node.local === "CompanyID" && parent.namespace === document_rules_CAC && parent.local === "PartyLegalEntity";
+        if (cii) {
+            if (id ? within("SpecifiedTaxRegistration") :
+                node.local !== "GlobalID" || within("SpecifiedTradeProduct") || within("ShipToTradeParty"))
+                return;
+        }
+        else if (!legal && !(id && parent.namespace === document_rules_CAC && parent.local === "PartyIdentification"))
+            return;
+        const code = trimXmlSpace(scheme);
+        if (ICD_SCHEME_CODES_SET.has(code) || admitsDiga(inv, ctx, code))
+            return;
+        const seller = within(cii ? "SellerTradeParty" : "AccountingSupplierParty");
+        const buyer = within(cii ? "BuyerTradeParty" : "AccountingCustomerParty");
+        const payee = within(cii ? "PayeeTradeParty" : "PayeeParty");
+        if (!cii && !legal && code === "SEPA" && (seller || payee))
+            return;
+        const role = seller ? "seller" : buyer ? "buyer" : payee ? "payee" : "";
+        const field = seller ? (legal ? "BT-30" : "BT-29") : buyer ? (legal ? "BT-47" : "BT-46") :
+            payee ? (legal ? "BT-61" : "BT-60") : [];
+        report((cii ? id : legal) ? "BR-CL-11" : "BR-CL-10", field, `The receiver cannot identify the scheme for this ${role ? role + " " : ""}${legal ? "registration number" : "identifier"}.`, "Check the identifier with its issuer. Set schemeID to the matching ISO 6523 code. If the scheme is optional, omit the attribute instead of leaving it empty.", node);
+    }
+    function visit(node, parent, priceAdjustment = false) {
         const { namespace: ns, local, text } = node;
-        if (network && cii && ns === ram && local === "ID" && parent.local === "BusinessProcessSpecifiedDocumentContextParameter" && !text.trim())
-            fail("PEPPOL-EN16931-R008", "BT-23", "The business process identifier is empty.", "Supply the process identifier.");
+        current = node;
+        if (ns === (cii ? document_rules_ram : document_rules_CBC) && (local === "ID" || local === (cii ? "GlobalID" : "CompanyID"))) {
+            const scheme = attr(node, "schemeID");
+            if (scheme !== undefined)
+                identifierScheme(node, parent, scheme);
+        }
+        if (cii && ns === document_rules_ram && local === "ExemptionReasonCode" &&
+            !VATEX_CODES_SET.has(trimXmlSpace(text).toUpperCase())) {
+            report("BR-CL-22", "BT-121", "The VAT exemption code is empty or unrecognised.", "Check the VAT treatment and use the matching VATEX code. Remove an unused code element.", node);
+        }
+        // UBL-DT-07 tests the presence of the attribute, across all UBL profiles.
+        if (!cii && local.endsWith("BinaryObject") && attr(node, "filename") === undefined)
+            report("UBL-DT-07", "BT-125", "The buyer cannot identify the embedded file because its filename is missing.", "Add the original file name and extension in the filename attribute.", node);
+        // UBL-DT-01 counts characters after the point in the original XML.
+        // Unit prices and amounts below a Price with an AllowanceCharge are exempt.
+        const exemptPrice = priceAdjustment ||
+            (!cii && ns === document_rules_CAC && local === "Price" && !!firstChild(node, document_rules_CAC, "AllowanceCharge"));
+        if (!cii && !priceAdjustment && local.endsWith("Amount") && !local.endsWith("PriceAmount")) {
+            const dot = text.indexOf(".");
+            if (dot >= 0 && text.length - dot - 1 > 2) {
+                report("UBL-DT-01", [], "This amount has more than two characters after the decimal point.", "Check the amount and export it with up to two decimal places. Remove trailing spaces.", node);
+            }
+        }
+        if (cii ? ns === document_rules_ram && local === "ID" && parent.namespace === document_rules_ram && parent.local === "ApplicableTradeSettlementFinancialCard"
+            : ns === document_rules_CBC && local === "PrimaryAccountNumberID" && parent.namespace === document_rules_CAC && parent.local === "CardAccount") {
+            const finding = cardNumberFinding(text, cii);
+            if (finding) {
+                const { line, column, path } = node;
+                finding.location = { line, column, path, exact: true };
+                errors.push(finding);
+            }
+        }
+        // Read every group separately. The flattened model keeps just one
+        // exemption reason per category and may supply defaults on generation.
+        const tax = cii ? ns === document_rules_ram && local === "ApplicableTradeTax" &&
+            parent.local === "ApplicableHeaderTradeSettlement" :
+            ns === document_rules_CAC && local === "TaxCategory" && parent.local === "TaxSubtotal";
+        const adjustment = cii ? ns === document_rules_ram && local === "CategoryTradeTax" :
+            ns === document_rules_CAC && local === "TaxCategory" && parent.local === "AllowanceCharge";
+        if (tax || adjustment) {
+            const get = (name) => firstChild(node, cii ? document_rules_ram : document_rules_CBC, name)?.text.trim();
+            const category = get(cii ? "CategoryCode" : "ID");
+            if (adjustment && category && !VAT_CATEGORY_CODES_SET.has(category)) {
+                const flag = cii ? firstChild(parent, document_rules_ram, "ChargeIndicator")?.children[0]?.text.trim()
+                    : firstChild(parent, document_rules_CBC, "ChargeIndicator")?.text.trim();
+                fail("BR-CL-17", flag === "true" || flag === "1" ? "BT-102" : "BT-95", "This adjustment has an unrecognised VAT category.", "Check the VAT treatment of this allowance or charge and export the corresponding category code.");
+            }
+            if (tax && !get(cii ? "ExemptionReason" : "TaxExemptionReason") &&
+                !get(cii ? "ExemptionReasonCode" : "TaxExemptionReasonCode")) {
+                const reason = category === "K" ? "BR-IC-10" : category === "G" ? "BR-G-10" :
+                    category === "O" ? "BR-O-10" : category === "AE" ? "BR-AE-10" :
+                        category === "E" ? "BR-E-10" : undefined;
+                if (reason)
+                    fail(reason, ["BT-120", "BT-121"], `VAT category ${category} needs a reason so the buyer can see why no VAT was charged.`, "Include the exemption reason or its code in this VAT breakdown. Check the exported XML again.");
+            }
+        }
+        currencyCodeRule(node, cii, report);
+        source?.(node, parent);
         if (network && ((!cii && ns === document_rules_CBC && local === "BaseQuantity") ||
-            (cii && ns === ram && local === "BasisQuantity" && parent.local === "NetPriceProductTradePrice")) &&
+            (cii && ns === document_rules_ram && local === "BasisQuantity" && parent.local === "NetPriceProductTradePrice")) &&
             text.trim() && Number(text) <= 0 && !isPeppol(inv))
             fail("PEPPOL-EN16931-R121", "BT-149", "The price base quantity must be positive.", "Use the positive quantity to which the price applies.");
-        if (cii && ns === ram) {
-            if (local === "ApplicableHeaderTradeAgreement")
-                singleton(node, ram, "BuyerReference", "BT-10");
-            if (xr && local === "SpecifiedLineTradeSettlement" && childrenNamed(node, ram, "ApplicableTradeTax").length > 1)
+        if (cii && ns === document_rules_ram) {
+            // CEN distinguishes a repeated date in the header from conflicting
+            // date codes anywhere in ApplicableTradeTax. Repeating one code is OK.
+            if (local === "ApplicableHeaderTradeSettlement") {
+                const second = childrenNamed(node, document_rules_ram, "ApplicableTradeTax").flatMap(t => childrenNamed(t, document_rules_ram, "TaxPointDate"))[1];
+                if (second)
+                    report("CII-SR-461", "BT-7", "The VAT point date applies to the whole invoice. More than one VAT breakdown contains the date.", "Keep TaxPointDate in one header VAT breakdown, even if all rates use the same date.", second);
+            }
+            if (local === "DueDateTypeCode" && parent.namespace === document_rules_ram && parent.local === "ApplicableTradeTax") {
+                taxPointCode ??= text;
+                if (!conflictingTaxPoint && taxPointCode !== text) {
+                    conflictingTaxPoint = true;
+                    report("CII-SR-462", "BT-8", "The VAT groups disagree about which event determines the VAT point date.", "Confirm the event and use one DueDateTypeCode value across the invoice.", node);
+                }
+            }
+            if (local === "SpecifiedTradeAllowanceCharge") {
+                const indicator = child(node, "ChargeIndicator");
+                const flag = indicator && firstChild(indicator, document_rules_udt, "Indicator")?.text.trim();
+                const line = parent.local === "SpecifiedLineTradeSettlement";
+                const charge = flag === "true" || flag === "1";
+                const group = line ? charge ? "BG-28" : "BG-27" : charge ? "BG-21" : "BG-20";
+                if (!indicator)
+                    report("CII-SR-463", [], "The buyer cannot tell whether to add or subtract the adjustment.", "Include ChargeIndicator with true for a charge or false for an allowance.", node);
+                const values = childrenNamed(node, document_rules_ram, "ActualAmount");
+                if (indicator && !values[0]?.text.trim())
+                    report(line ? charge ? "BR-43" : "BR-41" : charge ? "BR-36" : "BR-31", line ? charge ? "BT-141" : "BT-136" : charge ? "BT-99" : "BT-92", `The ${line ? "line" : "invoice"} ${charge ? "charge" : "allowance"} has no amount.`, "Check the agreed amount and include it in ActualAmount, even when it is zero.", values[0] ?? node);
+                if (values[1])
+                    report("CII-SR-473", group, "One adjustment has multiple amounts.", "Keep one ActualAmount per adjustment. Use separate groups for separate charges or allowances.", values[1]);
+                const duplicate = childrenNamed(node, document_rules_ram, "CategoryTradeTax")[1];
+                if (duplicate)
+                    report("CII-SR-472", group, "One adjustment has multiple VAT groups.", "Split the adjustment by VAT category. Keep one CategoryTradeTax group for each adjustment.", duplicate);
+            }
+            if (local === "ApplicableHeaderTradeAgreement") {
+                singleton(node, document_rules_ram, "BuyerReference", "BT-10");
+                // CEN CII counts direct children of each party role separately.
+                // EmailURIUniversalCommunication inside a contact is not an endpoint.
+                for (const role of ["SellerTradeParty", "BuyerTradeParty"]) {
+                    const parties = childrenNamed(node, document_rules_ram, role);
+                    const seller = role === "SellerTradeParty";
+                    const owner = seller ? "seller" : "buyer";
+                    const contact = parties.flatMap(p => childrenNamed(p, document_rules_ram, "DefinedTradeContact"))[1];
+                    if (contact)
+                        report(seller ? "CII-SR-455" : "CII-SR-456", seller ? "BG-6" : "BG-9", `The ${owner} has more than one contact. The recipient needs one contact for invoice questions.`, `Confirm the ${owner} contact and keep their details in one DefinedTradeContact group.`, contact);
+                    const endpoint = parties.flatMap(p => childrenNamed(p, document_rules_ram, "URIUniversalCommunication"))[1];
+                    if (endpoint)
+                        report(seller ? "CII-SR-459" : "CII-SR-460", seller ? "BT-34" : "BT-49", `The ${owner} has more than one electronic address. This can prevent delivery.`, `Confirm the ${owner} address and keep one URIUniversalCommunication group for that party.`, endpoint);
+                }
+            }
+            if (xr && local === "SpecifiedLineTradeSettlement" && childrenNamed(node, document_rules_ram, "ApplicableTradeTax").length > 1)
                 fail("CII-SR-454", "BT-151", "Multiple tax groups on one XRechnung line.", "Keep one ApplicableTradeTax per line. Put the tax breakdowns in the header settlement.");
             if (local === "ApplicableTradeTax" && child(node, "TypeCode")?.text.trim() === "VAT") {
                 const cat = child(node, "CategoryCode")?.text.trim();
@@ -71172,15 +75461,10 @@ function documentRules(inv, root, ctx) {
                     cat === "L" &&
                     !(Number(child(node, "RateApplicablePercent")?.text) > 0))
                     fail("BR-AF-05", "BT-152", "CII requires a positive IGIC rate on the line.", "Check the rate and category against the transaction.");
-                if (parent.local === "ApplicableHeaderTradeSettlement" &&
-                    (cat === "O" || cat === "AE") &&
-                    !child(node, "ExemptionReason") &&
-                    !child(node, "ExemptionReasonCode"))
-                    fail(cat === "O" ? "BR-O-10" : "BR-AE-10", "BT-120", "The VAT breakdown is missing its exemption reason.", "Provide an exemption reason or code on the VAT breakdown.");
             }
             if (local === "SpecifiedTradeAllowanceCharge" && parent.local === "ApplicableHeaderTradeSettlement") {
                 const flag = child(node, "ChargeIndicator");
-                const charge = flag && firstChild(flag, udt, "Indicator")?.text === "true";
+                const charge = flag && firstChild(flag, document_rules_udt, "Indicator")?.text === "true";
                 for (const field of ["BasisAmount", "ActualAmount"]) {
                     const amount = child(node, field)?.text.trim();
                     if (amount && (amount.split(".")[1]?.length ?? 0) > 2)
@@ -71196,6 +75480,14 @@ function documentRules(inv, root, ctx) {
                 attr(node, "currencyID") !== undefined)
                 fail("CII-DT-031", "BT-5", `${local} must not carry currencyID in CII.`, "Remove currencyID here and keep the currency on TaxTotalAmount.");
             if (local === "AdditionalReferencedDocument") {
+                // CEN BR-52 applies to every CII reference, including a tender or
+                // invoiced object that maps outside supportingDocuments.
+                const ref = child(node, "IssuerAssignedID");
+                if (!ref?.text.trim()) {
+                    const { line, column, path } = ref ?? node;
+                    const finding = fail("BR-52", "BT-122", `The reference on XML line ${line} has no ID. The buyer needs it to identify the document.`, "Enter the original reference number in IssuerAssignedID and export again.");
+                    finding.location = { line, column, path, exact: !!ref };
+                }
                 if (parent.local === "SpecifiedLineTradeSettlement")
                     lineReference(node);
                 const uri = child(node, "URIID");
@@ -71203,7 +75495,7 @@ function documentRules(inv, root, ctx) {
                     url(uri.text);
             }
             if (local === "IssueDateTime" && parent.local === "ExchangedDocument") {
-                const date = firstChild(node, udt, "DateTimeString");
+                const date = firstChild(node, document_rules_udt, "DateTimeString");
                 if (date && attr(date, "format") !== "102")
                     fail("BR-03", "BT-2", "The CII issue date needs format 102.", "Use eight digits and format 102 on DateTimeString.");
             }
@@ -71222,25 +75514,24 @@ function documentRules(inv, root, ctx) {
                 fail("BR-DEX-01", "BT-125", "The attachment has no MIME code.", "Set mimeCode to the actual media type of the attachment.");
         }
         if (cii &&
-            ns === udt &&
+            ns === document_rules_udt &&
             local === "DateTimeString" &&
             attr(node, "format") === "102" &&
             !/^\d{4}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$/.test(text.trim()))
             fail("CII-DT-097", "BT-2", "A CII format 102 date has the wrong shape.", "Use YYYYMMDD without hyphens.");
         if (!cii && ns === document_rules_CAC) {
-            if (network &&
-                local === "PrepaidPayment" &&
-                node.children.some((n) => n.namespace === document_rules_CBC && !n.text.trim()))
-                fail("PEPPOL-EN16931-R008", "BT-115", "A payment contains an empty field.", "Fill out the field or omit it if optional.");
-            if (local === "PartyIdentification" &&
-                attrIf(child(node, "ID"), "schemeID") === "SEPA" &&
-                parent.local === "Party" &&
-                buyerParty === parent)
-                fail(isXrExtension(inv, ctx) ? "BR-DEX-04" : "BR-CL-10", "BT-46", "The buyer cannot be a SEPA creditor identifier.", "Use the buyer's registered scheme. Reserve SEPA for the seller or payee.");
             if (childrenNamed(node, document_rules_CAC, "AddressLine").length > 1)
                 fail("UBL-SR-51", "BT-162", "An address has multiple third address lines.", "Use StreetName and AdditionalStreetName before one AddressLine.");
             if (local === "LegalMonetaryTotal" && !child(node, "PayableAmount"))
                 fail("ATW-XSD-UBL-STRUCTURE", "BT-115", "LegalMonetaryTotal lacks the required PayableAmount.", "Add the outstanding balance including currencyID.");
+            if (node === buyerParty || local === "PayeeParty") {
+                const payee = local === "PayeeParty";
+                const duplicate = values(childrenNamed(node, document_rules_CAC, "PartyIdentification"), "ID")
+                    .filter(id => !payee || attr(id, "schemeID")?.toUpperCase() !== "SEPA")[1];
+                if (duplicate)
+                    report(payee ? "UBL-SR-20" : "UBL-SR-16", payee ? "BT-60" : "BT-46", "More than one identifier makes it unclear which account to match.", payee ? "Keep one payee identifier. A separate SEPA creditor identifier is allowed." :
+                        "Keep only the identifier agreed with the buyer.", duplicate);
+            }
             if (local === "PayeeParty") {
                 const names = values(childrenNamed(node, document_rules_CAC, "PartyName"), "Name");
                 if (names.length > 1 || !names.some(n => n.text !== inv.seller?.name))
@@ -71256,12 +75547,12 @@ function documentRules(inv, root, ctx) {
                 const sub = local === "SubInvoiceLine";
                 if (sub && !isXrExtension(inv, ctx))
                     fail("UBL-CR-646", "BG-25", "The invoice contains a subordinate line outside the extension.", "Flatten the line hierarchy or use the XRechnung extension.");
-                if (!sub || isXrExtension(inv, ctx)) {
+                if (!sub)
+                    lineCardinality(node);
+                else if (isXrExtension(inv, ctx)) {
                     const item = firstChild(node, document_rules_CAC, "Item");
                     if (item && childrenNamed(item, document_rules_CAC, "ClassifiedTaxCategory").length !== 1)
-                        fail(sub ? "BR-DEX-03" : "UBL-SR-48", "BT-151", sub
-                            ? "An XRechnung sub-line must have exactly one VAT category."
-                            : "A UBL invoice line must have exactly one VAT category.", "Give each item exactly one ClassifiedTaxCategory.");
+                        fail("BR-DEX-03", "BT-151", "An XRechnung sub-line must have exactly one VAT category.", "Give each item exactly one ClassifiedTaxCategory.");
                 }
                 for (const ref of childrenNamed(node, document_rules_CAC, "DocumentReference"))
                     lineReference(ref);
@@ -71282,12 +75573,13 @@ function documentRules(inv, root, ctx) {
                 fail("ATW-XSD-UBL-STRUCTURE", local === "IssueDate" ? "BT-2" : local === "StartDate" ? "BT-73" : local === "EndDate" ? "BT-74" : "BT-9", "The UBL date has an invalid lexical form.", "Use YYYY-MM-DD.");
             if (local === "EmbeddedDocumentBinaryObject" && !attr(node, "mimeCode"))
                 fail("ATW-XSD-UBL-STRUCTURE", "BT-125", "A binary attachment has no media type.", "Supply mimeCode on EmbeddedDocumentBinaryObject.");
-            if (network && local === "SalesOrderID" && !text.trim())
-                fail("PEPPOL-EN16931-R008", "BT-14", "The sales order identifier is empty.", "Remove the empty SalesOrderID or supply the order number.");
         }
-        if (cii ? ns === ram || ns === rsm : ns === document_rules_CAC)
+        if (node.children.length && (network || (cii ? ns === document_rules_ram || ns === document_rules_rsm : ns === document_rules_CAC))) {
+            ancestors.push(node);
             for (const n of node.children)
-                visit(n, node);
+                visit(n, node, exemptPrice);
+            ancestors.pop();
+        }
     }
     function attrIf(node, name) {
         return node && attr(node, name);
@@ -71317,6 +75609,12 @@ function documentRules(inv, root, ctx) {
                 fail("BR-CL-08", "BT-21", "The invoice note has an unknown subject code.", "Use a UNTDID 4451 code or omit the subject prefix.");
         }
         const payments = childrenNamed(root, document_rules_CAC, "PaymentMeans");
+        // UBL-SR-54/55 count the groups across the invoice. Splitting them
+        // between separate PaymentMeans elements does not make them unique.
+        if (payments.flatMap(p => childrenNamed(p, document_rules_CAC, "CardAccount")).length > 1)
+            fail("UBL-SR-54", "BG-18", "The invoice lists more than one payment card account.", "Confirm which card was used and keep only one CardAccount across all payment instructions.");
+        if (payments.flatMap(p => childrenNamed(p, document_rules_CAC, "PaymentMandate")).length > 1)
+            fail("UBL-SR-55", "BG-19", "The invoice lists more than one debit mandate.", "Check the signed mandate and keep only one PaymentMandate across all payment instructions.");
         const codes = values(payments, "PaymentMeansCode");
         if (new Set(codes.map((n) => n.text)).size > 1)
             fail("UBL-SR-47", "BT-81", "The payment instructions specify different payment means codes.", "Use one payment means code across all payment instructions.");
@@ -71384,25 +75682,17 @@ function documentRules(inv, root, ctx) {
             fail("BR-DE-CVD-03", "BG-25", "No invoice line identifies a vehicle and its procurement status.", "Put the CVD classification and cva attribute on the same line.");
     }
     // Do not descend into arbitrary extensions or attachments.
-    const tx = cii ? firstChild(root, rsm, "SupplyChainTradeTransaction") : root;
+    const tx = cii ? firstChild(root, document_rules_rsm, "SupplyChainTradeTransaction") : root;
     if (!tx)
         return errors;
-    const settlement = cii ? firstChild(tx, ram, "ApplicableHeaderTradeSettlement") : root;
-    if (settlement) {
-        const extra = cii
-            ? childrenNamed(settlement, ram, "SpecifiedTradeSettlementHeaderMonetarySummation").flatMap((s) => childrenNamed(s, ram, "TaxTotalAmount")).length - 1
-            : childrenNamed(root, document_rules_CAC, "TaxTotal").filter((t) => !firstChild(t, document_rules_CAC, "TaxSubtotal")).length;
-        if (extra >= 0 && extra !== (inv.vatAccountingCurrency ? 1 : 0)) {
-            fail("PEPPOL-EN16931-R054", "BT-111", "The number of accounting-currency VAT totals disagrees with BT-6.", "Include one additional VAT total when a tax accounting currency is supplied. Otherwise omit the additional total.");
-        }
-    }
+    const settlement = cii ? firstChild(tx, document_rules_ram, "ApplicableHeaderTradeSettlement") : root;
     function allowances(parent, price) {
         if (!parent)
             return;
         const name = price ? "AppliedTradeAllowanceCharge" : "SpecifiedTradeAllowanceCharge";
-        for (const ac of childrenNamed(parent, cii ? ram : document_rules_CAC, cii ? name : "AllowanceCharge")) {
-            const indicator = firstChild(ac, cii ? ram : document_rules_CBC, "ChargeIndicator");
-            const raw = cii && indicator ? firstChild(indicator, udt, "Indicator")?.text : indicator?.text;
+        for (const ac of childrenNamed(parent, cii ? document_rules_ram : document_rules_CAC, cii ? name : "AllowanceCharge")) {
+            const indicator = firstChild(ac, cii ? document_rules_ram : document_rules_CBC, "ChargeIndicator");
+            const raw = cii && indicator ? firstChild(indicator, document_rules_udt, "Indicator")?.text : indicator?.text;
             if (raw?.trim() !== "true" && raw?.trim() !== "false") {
                 fail(!cii ? "PEPPOL-EN16931-R043" : price ? "PEPPOL-EN16931-R043-2" : "PEPPOL-EN16931-R043-1", price ? "BT-147" : "BG-27", !cii
                     ? "The UBL charge indicator must be a boolean word."
@@ -71415,98 +75705,17 @@ function documentRules(inv, root, ctx) {
         }
     }
     allowances(settlement, false);
-    for (const line of childrenNamed(tx, cii ? ram : document_rules_CAC, cii ? "IncludedSupplyChainTradeLineItem" : root.local + "Line")) {
-        allowances(cii ? firstChild(line, ram, "SpecifiedLineTradeSettlement") : line, false);
-        const agreement = cii ? firstChild(line, ram, "SpecifiedLineTradeAgreement") : line;
+    for (const line of childrenNamed(tx, cii ? document_rules_ram : document_rules_CAC, cii ? "IncludedSupplyChainTradeLineItem" : root.local + "Line")) {
+        allowances(cii ? firstChild(line, document_rules_ram, "SpecifiedLineTradeSettlement") : line, false);
+        const agreement = cii ? firstChild(line, document_rules_ram, "SpecifiedLineTradeAgreement") : line;
         if (agreement)
-            allowances(firstChild(agreement, cii ? ram : document_rules_CAC, cii ? "GrossPriceProductTradePrice" : "Price"), true);
+            allowances(firstChild(agreement, cii ? document_rules_ram : document_rules_CAC, cii ? "GrossPriceProductTradePrice" : "Price"), true);
     }
     return errors;
 }
 
-;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/codelists/allowance-reason.js
-/**
- * GENERATED FILE — do not edit by hand.
- *
- * Source:  ConnectingEurope/eInvoicing-EN16931
- *          ubl/schematron/codelist/EN16931-UBL-codes.sch
- * Ref:     validation-1.3.16
- * Lists:   BR-CL-19 (UNCL 5189)
- * Emitted: 2026-08-10 by scripts/build-codelists.mjs
- *
- * This is the same artefact the KoSIT validator evaluates, so a BR-CL finding
- * here and a BR-CL finding from KoSIT are drawn from one source of truth.
- * Regenerate with: node scripts/build-codelists.mjs
- */
-/**
- * Allowance reason codes (BT-98 document level, BT-140 line level),
- * admitted by BR-CL-19.
- *
- * Nineteen codes, and none of them is a free-text escape hatch: if none
- * fits, omit the code and give the reason as text (BT-97 / BT-139)
- * instead. BR-33 / BR-42 are satisfied by either.
- *
- * The list is *not* interchangeable with the charge list
- * (`CHARGE_REASON_CODES`, UNCL 7161): they overlap on codes that mean
- * different things, so an allowance carrying a charge reason code fails
- * BR-CL-19 and vice versa.
- *
- * 19 codes.
- */
-const ALLOWANCE_REASON_CODES = Object.freeze([
-    "41", "42", "60", "62", "63", "64", "65", "66", "67", "68", "70", "71",
-    "88", "95", "100", "102", "103", "104", "105",
-]);
-/** Membership lookup for {@link ALLOWANCE_REASON_CODES}. */
-const ALLOWANCE_REASON_CODES_SET = new Set(ALLOWANCE_REASON_CODES);
-
-;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/codelists/charge-reason.js
-/**
- * GENERATED FILE — do not edit by hand.
- *
- * Source:  ConnectingEurope/eInvoicing-EN16931
- *          ubl/schematron/codelist/EN16931-UBL-codes.sch
- * Ref:     validation-1.3.16
- * Lists:   BR-CL-20 (UNCL 7161)
- * Emitted: 2026-08-10 by scripts/build-codelists.mjs
- *
- * This is the same artefact the KoSIT validator evaluates, so a BR-CL finding
- * here and a BR-CL finding from KoSIT are drawn from one source of truth.
- * Regenerate with: node scripts/build-codelists.mjs
- */
-/**
- * Charge reason codes (BT-105 document level, BT-145 line level), admitted
- * by BR-CL-20.
- *
- * Far larger than the allowance list, because a charge can be almost any
- * service added to a supply. Frequently wanted: `FC` freight service,
- * `PC` packing, `IN` insurance, `ABK` miscellaneous, `SH` handling.
- *
- * 178 codes.
- */
-const CHARGE_REASON_CODES = Object.freeze([
-    "AA", "AAA", "AAC", "AAD", "AAE", "AAF", "AAH", "AAI", "AAS", "AAT", "AAV",
-    "AAY", "AAZ", "ABA", "ABB", "ABC", "ABD", "ABF", "ABK", "ABL", "ABN",
-    "ABR", "ABS", "ABT", "ABU", "ACF", "ACG", "ACH", "ACI", "ACJ", "ACK",
-    "ACL", "ACM", "ACS", "ADC", "ADE", "ADJ", "ADK", "ADL", "ADM", "ADN",
-    "ADO", "ADP", "ADQ", "ADR", "ADT", "ADW", "ADY", "ADZ", "AEA", "AEB",
-    "AEC", "AED", "AEF", "AEH", "AEI", "AEJ", "AEK", "AEL", "AEM", "AEN",
-    "AEO", "AEP", "AES", "AET", "AEU", "AEV", "AEW", "AEX", "AEY", "AEZ", "AJ",
-    "AU", "CA", "CAB", "CAD", "CAE", "CAF", "CAI", "CAJ", "CAK", "CAL", "CAM",
-    "CAN", "CAO", "CAP", "CAQ", "CAR", "CAS", "CAT", "CAU", "CAV", "CAW",
-    "CAX", "CAY", "CAZ", "CD", "CG", "CS", "CT", "DAB", "DAD", "DAC", "DAF",
-    "DAG", "DAH", "DAI", "DAJ", "DAK", "DAL", "DAM", "DAN", "DAO", "DAP",
-    "DAQ", "DL", "EG", "EP", "ER", "FAA", "FAB", "FAC", "FC", "FH", "FI",
-    "GAA", "HAA", "HD", "HH", "IAA", "IAB", "ID", "IF", "IR", "IS", "KO", "L1",
-    "LA", "LAA", "LAB", "LF", "MAE", "MI", "ML", "NAA", "OA", "PA", "PAA",
-    "PC", "PL", "PRV", "RAB", "RAC", "RAD", "RAF", "RE", "RF", "RH", "RV",
-    "SA", "SAA", "SAD", "SAE", "SAI", "SG", "SH", "SM", "SU", "TAB", "TAC",
-    "TT", "TV", "V1", "V2", "WH", "XAA", "YY", "ZZZ",
-]);
-/** Membership lookup for {@link CHARGE_REASON_CODES}. */
-const CHARGE_REASON_CODES_SET = new Set(CHARGE_REASON_CODES);
-
 ;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/rules-allowance.js
+
 
 
 
@@ -71618,7 +75827,7 @@ const CATEGORY_SPEC = {
         element: "cac:TaxCategory/cbc:ID",
     },
 };
-const sellerVatOrTaxNumberOrRep = (inv) => (inv.seller ? sellerTaxIdentified(inv.seller) : false) ||
+const sellerVatOrTaxNumberOrRep = (inv, ctx) => (inv.seller ? sellerTaxIdentified(inv.seller, ctx) : false) ||
     !blank(inv.taxRepresentative?.vatId);
 const sellerVatOrRep = (inv) => !blank(inv.seller?.vatId) || !blank(inv.taxRepresentative?.vatId);
 const buyerIdentified = (inv) => !blank(inv.buyer?.vatId) || !blank(inv.buyer?.legalRegistrationId);
@@ -71660,7 +75869,7 @@ const CATEGORY_SPECS = [
     {
         category: "AE",
         requires: `${SELLER_IDENTIFIERS}, and the buyer VAT identifier (BT-48) and/or the buyer legal registration identifier (BT-47)`,
-        satisfied: (inv) => sellerVatOrTaxNumberOrRep(inv) && buyerIdentified(inv),
+        satisfied: (inv, ctx) => sellerVatOrTaxNumberOrRep(inv, ctx) && buyerIdentified(inv),
         identityFields: ["BT-31", "BT-48"],
         identityWhy: "Reverse charge moves the VAT liability to the buyer, who self-assesses it. A document level adjustment in category AE changes the base they self-assess on, so both ends of the transfer have to be identifiable: yours for the output side that reports zero, theirs for the input side that reports the tax. This is the only allowance/charge family that constrains the buyer as well as the seller.",
         identityFix: "Set buyer.vatId to your client's VAT number (buyer.legalRegistrationId also satisfies the rule) and make sure seller.vatId or seller.taxRegistrationId is set. Validate the buyer's number against VIES on the invoice date and keep the response — if it is invalid at the time of supply the liability stays with you.",
@@ -72003,8 +76212,9 @@ const allowanceChargeRules = [
                 rule,
                 field,
                 severity: "fatal",
+                ...compareTotals(inv.currency, field, declaredValue, computedValue),
                 message: `${rule} requires ${field} to equal Σ ${term}, the sum of the ${group} amounts on the document. You declared ${round2(declaredValue).toFixed(2)} for ${field}, but the ${count === 1 ? "single entry" : `${count} entries`} in ${key === "allowanceTotalAmount" ? "allowances" : "charges"} sum to ${computedValue.toFixed(2)} — a difference of ${delta > 0 ? "+" : ""}${delta.toFixed(2)} ${inv.currency}. ${why}`,
-                fix: `Either correct the ${key === "allowanceTotalAmount" ? "allowances" : "charges"} array so it sums to your declared figure, or drop declaredTotals.${key} and let the library compute it — generation always emits the computed value regardless of what you declare. Sum the *rounded* entry amounts, in that order: EN 16931 rounds each amount to two decimals and then adds.`,
+                fix: "Check the adjustments against your records. Round each amount to two decimals, add them and compare the sum with the stated total. Correct the source and check again.",
                 example: `"declaredTotals": { "${key}": ${computedValue.toFixed(2)} }`,
                 xpath: `/ubl:Invoice/cac:LegalMonetaryTotal/${element}`,
                 docsUrl: page(rule),
@@ -72069,7 +76279,7 @@ const allowanceChargeRules = [
             const affected = entries.filter((t) => t.entry.vatCategory === spec.category);
             if (affected.length === 0)
                 continue;
-            if (spec.satisfied(inv))
+            if (spec.satisfied(inv, ctx))
                 continue;
             for (const kind of ["allowance", "charge"]) {
                 const isCharge = kind === "charge";
@@ -72124,10 +76334,10 @@ const allowanceChargeRules = [
                 example = `"vatCategory": "${spec.category}", "vatRate": ${spec.category === "L" ? 7 : 10}`;
             }
             else if (spec.rate === "zero") {
-                if (rate === undefined || rate === 0)
+                if (rate === 0 || (rate === undefined && !ctx?.document))
                     continue;
                 requirement = `must be 0 (zero), but it is ${show(rate)}`;
-                fix = `Set ${path}.vatRate to 0, or omit it — this library normalises the rate for category ${spec.category} either way. If you did mean to charge ${show(rate)}% VAT on this ${isCharge ? "charge" : "allowance"}, the category should be S instead, and that will change which breakdown group it nets into.`;
+                fix = ctx?.document ? "Check the category and include a zero VAT rate on this adjustment." : `Set ${path}.vatRate to 0, or omit it — this library normalises the rate for category ${spec.category} either way. If you did mean to charge ${show(rate)}% VAT on this ${isCharge ? "charge" : "allowance"}, the category should be S instead, and that will change which breakdown group it nets into.`;
                 example = `"vatCategory": "${spec.category}", "vatRate": 0`;
             }
             else {
@@ -72300,53 +76510,6 @@ const allowanceChargeRules = [
     },
 ];
 
-;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/codelists/currency.js
-/**
- * GENERATED FILE — do not edit by hand.
- *
- * Source:  ConnectingEurope/eInvoicing-EN16931
- *          ubl/schematron/codelist/EN16931-UBL-codes.sch
- * Ref:     validation-1.3.16
- * Lists:   BR-CL-04 (ISO 4217 alpha-3)
- * Emitted: 2026-08-10 by scripts/build-codelists.mjs
- *
- * This is the same artefact the KoSIT validator evaluates, so a BR-CL finding
- * here and a BR-CL finding from KoSIT are drawn from one source of truth.
- * Regenerate with: node scripts/build-codelists.mjs
- */
-/**
- * ISO 4217 alphabetic currency codes, as admitted by BR-CL-03/BR-CL-04.
- *
- * Includes the fund codes (BOV, CHE, CHW, CLF, COU, MXV, USN, UYI, …) and
- * the metals (XAU, XAG, XPD, XPT) — the schematron admits the whole list,
- * so we do too rather than second-guessing which are plausible on an
- * invoice.
- *
- * 178 codes.
- */
-const CURRENCY_CODES = Object.freeze([
-    "AED", "AFN", "ALL", "AMD", "AOA", "ARS", "AUD", "AWG", "AZN", "BAM",
-    "BBD", "BDT", "BHD", "BIF", "BMD", "BND", "BOB", "BOV", "BRL", "BSD",
-    "BTN", "BWP", "BYN", "BZD", "CAD", "CDF", "CHE", "CHF", "CHW", "CLF",
-    "CLP", "CNH", "CNY", "COP", "COU", "CRC", "CUP", "CVE", "CZK", "DJF",
-    "DKK", "DOP", "DZD", "EGP", "ERN", "ETB", "EUR", "FJD", "FKP", "GBP",
-    "GEL", "GHS", "GIP", "GMD", "GNF", "GTQ", "GYD", "HKD", "HNL", "HTG",
-    "HUF", "IDR", "ILS", "INR", "IQD", "IRR", "ISK", "JMD", "JOD", "JPY",
-    "KES", "KGS", "KHR", "KMF", "KPW", "KRW", "KWD", "KYD", "KZT", "LAK",
-    "LBP", "LKR", "LRD", "LSL", "LYD", "MAD", "MDL", "MGA", "MKD", "MMK",
-    "MNT", "MOP", "MRU", "MUR", "MVR", "MWK", "MXN", "MXV", "MYR", "MZN",
-    "NAD", "NGN", "NIO", "NOK", "NPR", "NZD", "OMR", "PAB", "PEN", "PGK",
-    "PHP", "PKR", "PLN", "PYG", "QAR", "RON", "RSD", "RUB", "RWF", "SAR",
-    "SBD", "SCR", "SDG", "SEK", "SGD", "SHP", "SLE", "SOS", "SRD", "SSP",
-    "STD", "SVC", "SYP", "SZL", "THB", "TJS", "TMT", "TND", "TOP", "TRY",
-    "TTD", "TWD", "TZS", "UAH", "UGX", "USD", "USN", "UYI", "UYU", "UYW",
-    "UZS", "VES", "VED", "VND", "VUV", "WST", "XAF", "XAG", "XAU", "XBA",
-    "XBB", "XBC", "XBD", "XCD", "XCG", "XDR", "XOF", "XPD", "XPF", "XPT",
-    "XSU", "XTS", "XUA", "XXX", "YER", "ZAR", "ZMW", "ZWG",
-]);
-/** Membership lookup for {@link CURRENCY_CODES}. */
-const CURRENCY_CODES_SET = new Set(CURRENCY_CODES);
-
 ;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/codelists/payment-means.js
 /**
  * GENERATED FILE — do not edit by hand.
@@ -72382,38 +76545,6 @@ const PAYMENT_MEANS_CODES = Object.freeze([
 ]);
 /** Membership lookup for {@link PAYMENT_MEANS_CODES}. */
 const PAYMENT_MEANS_CODES_SET = new Set(PAYMENT_MEANS_CODES);
-
-;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/codelists/vat-category.js
-/**
- * GENERATED FILE — do not edit by hand.
- *
- * Source:  ConnectingEurope/eInvoicing-EN16931
- *          ubl/schematron/codelist/EN16931-UBL-codes.sch
- * Ref:     validation-1.3.16
- * Lists:   BR-CL-17 (UNTDID 5305 (UNCL5305), EN 16931 subset)
- * Emitted: 2026-08-10 by scripts/build-codelists.mjs
- *
- * This is the same artefact the KoSIT validator evaluates, so a BR-CL finding
- * here and a BR-CL finding from KoSIT are drawn from one source of truth.
- * Regenerate with: node scripts/build-codelists.mjs
- */
-/**
- * VAT category codes admitted by BR-CL-17 (BT-118) and BR-CL-18 (BT-151).
- *
- * Wider than this package's `VatCategory` union, which covers the seven
- * categories the generator can express. `L` (IGIC, Canary Islands), `M`
- * (IPSI, Ceuta/Melilla) and `B` (split payment, Italy) are legal EN 16931
- * codes with their own BR-AF-*, BR-AG-* and BR-B-* rule families, none of
- * which this build implements — so they pass BR-CL-17/18 and are then
- * refused by the model's own typing.
- *
- * 10 codes.
- */
-const VAT_CATEGORY_CODES = Object.freeze([
-    "AE", "L", "M", "E", "S", "Z", "G", "O", "K", "B",
-]);
-/** Membership lookup for {@link VAT_CATEGORY_CODES}. */
-const VAT_CATEGORY_CODES_SET = new Set(VAT_CATEGORY_CODES);
 
 ;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/codelists/unit.js
 /**
@@ -72838,8 +76969,8 @@ const sample = (codes, n) => codes.slice(0, n).map((c) => `"${c}"`).join(", ");
  * that, and say so — silently upper-casing here would hide a defect that the
  * regulator's validator will find.
  */
-const normalise = (value) => value.trim();
-const wrongCaseHint = (value, set) => set.has(value.trim().toUpperCase()) && value.trim() !== value.trim().toUpperCase()
+const rules_codelists_normalise = (value) => value.trim();
+const rules_codelists_wrongCaseHint = (value, set) => set.has(value.trim().toUpperCase()) && value.trim() !== value.trim().toUpperCase()
     ? ` The upper-case form "${value.trim().toUpperCase()}" *is* in the list — the code list is case-sensitive and the schematron compares the element content literally, so lower-case fails.`
     : "";
 const codelistRules = [
@@ -72857,7 +76988,7 @@ const codelistRules = [
     // tests `ram:TypeCode` against one 62-code literal that is the union of the
     // two, because CII has one type-code element for both document types.
     (inv) => {
-        const code = normalise(inv.invoiceTypeCode ?? DEFAULT_INVOICE_TYPE_CODE);
+        const code = rules_codelists_normalise(inv.invoiceTypeCode ?? DEFAULT_INVOICE_TYPE_CODE);
         if (INVOICE_TYPE_CODES_SET.has(code))
             return null;
         if (CREDIT_NOTE_TYPE_CODES_CL_SET.has(code))
@@ -72876,13 +77007,15 @@ const codelistRules = [
     // BR-CL-04: Invoice currency code MUST be coded using ISO code list 4217
     // alpha-3.  BR-CL-03: the same list, applied to the @currencyID attribute
     // that every monetary amount in the document carries.
-    (inv) => {
+    (inv, ctx) => {
+        if (ctx?.document)
+            return null; // Check actual codes on the source elements.
         if (blank(inv.currency))
             return null; // BR-05 reports absence
-        const code = normalise(inv.currency);
+        const code = rules_codelists_normalise(inv.currency);
         if (CURRENCY_CODES_SET.has(code))
             return null;
-        const hint = wrongCaseHint(inv.currency, CURRENCY_CODES_SET);
+        const hint = rules_codelists_wrongCaseHint(inv.currency, CURRENCY_CODES_SET);
         const out = [
             {
                 rule: "BR-CL-04",
@@ -72901,8 +77034,8 @@ const codelistRules = [
                 rule: "BR-CL-03",
                 field: "BT-5",
                 severity: "fatal",
-                message: `Every monetary amount in the document carries a currencyID attribute, and it must be an ISO 4217 alphabetic code. This library writes the invoice currency code (BT-5) into all of them, so "${code}" fails BR-CL-03 on each amount element — the line net amounts, the VAT breakdown amounts and all five document totals — as well as failing BR-CL-04 on the currency code itself.`,
-                fix: "Fix the currency code once, at the document level. There is no per-amount currency in this model, and EN 16931 does not permit mixing currencies inside one invoice: the only second currency it recognises is the VAT accounting currency (BT-6), which reports the VAT total again in the currency your tax authority requires and changes no other amount on the document. Set vatAccountingCurrency together with taxAmountInAccountingCurrency (BT-111) if you need it — BR-53 requires both or neither.",
+                message: `The currency code "${code}" on the amounts is invalid. A buyer needs the three-letter ISO 4217 code to read each amount correctly.`,
+                fix: "Check the invoice currency (BT-5) and use its uppercase code, such as EUR for euros. If you import XML, check currencyID on the amounts too. A VAT total in the accounting currency (BT-6) can have a different code.",
                 example: `"currency": "EUR"`,
                 xpath: "/ubl:Invoice/cac:LegalMonetaryTotal/cbc:PayableAmount/@currencyID",
                 docsUrl: `${DOCS}/BR-CL-03`,
@@ -72931,7 +77064,7 @@ const codelistRules = [
         const check = (value, field, who, setter, path) => {
             if (blank(value))
                 return; // BR-09 / BR-11 / BR-57 report absence
-            const code = normalise(value);
+            const code = rules_codelists_normalise(value);
             if (COUNTRY_CODES_SET.has(code))
                 return;
             const greek = code.toUpperCase() === "EL"
@@ -72944,7 +77077,7 @@ const codelistRules = [
                 rule: "BR-CL-14",
                 field,
                 severity: "fatal",
-                message: `The ${who} country code (${field}) must be an ISO 3166-1 alpha-2 code, but "${code}" is not in the list.${greek}${uk}${wrongCaseHint(value, COUNTRY_CODES_SET)} This code drives place-of-supply, reverse-charge and intra-community logic downstream, so a code the receiver cannot resolve stops the invoice at the door.`,
+                message: `The ${who} country code (${field}) must be an ISO 3166-1 alpha-2 code, but "${code}" is not in the list.${greek}${uk}${rules_codelists_wrongCaseHint(value, COUNTRY_CODES_SET)} This code drives place-of-supply, reverse-charge and intra-community logic downstream, so a code the receiver cannot resolve stops the invoice at the door.`,
                 fix: `Set ${setter} to the two-letter ISO 3166-1 code in upper case — "DE" Germany, "AT" Austria, "FR" France, "NL" Netherlands, "GR" Greece, "GB" United Kingdom.`,
                 example: `"countryCode": "DE"`,
                 xpath: path,
@@ -72962,13 +77095,13 @@ const codelistRules = [
         const code = inv.payment?.meansCode;
         if (blank(code))
             return null; // BR-49 / BR-DE-1 report absence
-        if (PAYMENT_MEANS_CODES_SET.has(normalise(code)))
+        if (PAYMENT_MEANS_CODES_SET.has(rules_codelists_normalise(code)))
             return null;
         return err({
             rule: "BR-CL-16",
             field: "BT-81",
             severity: "fatal",
-            message: `The payment means type code (BT-81) must come from UNTDID 4461, but "${normalise(code)}" is not in that list. The code is what tells the payer's system how the money is meant to move; free text such as "bank transfer" or an invented code is not resolvable.`,
+            message: `The payment means type code (BT-81) must come from UNTDID 4461, but "${rules_codelists_normalise(code)}" is not in that list. The code is what tells the payer's system how the money is meant to move; free text such as "bank transfer" or an invented code is not resolvable.`,
             fix: 'Use "58" SEPA credit transfer (the default for euro-area invoices), "30" credit transfer, "59" SEPA direct debit, "48" bank card, "57" standing agreement, "97" clearing between partners, or "1" instrument not defined. Note that XRechnung then requires the matching payment group: BG-17 for 30/58, BG-18 for 48/54/55, BG-19 for 59.',
             example: `"payment": { "meansCode": "58", "iban": "DE02120300000000202051" }`,
             xpath: "/ubl:Invoice/cac:PaymentMeans/cbc:PaymentMeansCode",
@@ -72984,13 +77117,13 @@ const codelistRules = [
             const raw = line?.vatCategory;
             if (blank(raw))
                 continue; // BR-CO-04 reports absence
-            if (VAT_CATEGORY_CODES_SET.has(normalise(raw)))
+            if (VAT_CATEGORY_CODES_SET.has(rules_codelists_normalise(raw)))
                 continue;
             out.push({
                 rule: "BR-CL-18",
                 field: "BT-151",
                 severity: "fatal",
-                message: `Line ${index + 1} has an invoiced item VAT category code (BT-151) of "${normalise(raw)}", which is not in UNTDID 5305. EN 16931 admits exactly ${VAT_CATEGORY_CODES.length} codes: ${sample(VAT_CATEGORY_CODES, VAT_CATEGORY_CODES.length)}. The category is not a label — it selects which BR-S/BR-Z/BR-E/BR-AE/BR-IC/BR-G/BR-O family of rules the line and its VAT breakdown are judged by.`,
+                message: `Line ${index + 1} has an invoiced item VAT category code (BT-151) of "${rules_codelists_normalise(raw)}", which is not in UNTDID 5305. EN 16931 admits exactly ${VAT_CATEGORY_CODES.length} codes: ${sample(VAT_CATEGORY_CODES, VAT_CATEGORY_CODES.length)}. The category is not a label — it selects which BR-S/BR-Z/BR-E/BR-AE/BR-IC/BR-G/BR-O family of rules the line and its VAT breakdown are judged by.`,
                 fix: 'Use "S" standard rated, "Z" zero rated, "E" exempt, "AE" reverse charge, "K" intra-community supply, "G" export outside the EU, "O" not subject to VAT, "L" IGIC (Canary Islands) or "M" IPSI (Ceuta and Melilla). Use "B" for Italian split payment.',
                 example: `"vatCategory": "S", "vatRate": 19`,
                 xpath: `/ubl:Invoice/cac:InvoiceLine[${index + 1}]/cac:Item/cac:ClassifiedTaxCategory/cbc:ID`,
@@ -73069,7 +77202,7 @@ const codelistRules = [
         for (const [index, line] of linesOf(inv).entries()) {
             if (blank(line?.unitCode))
                 continue; // BR-23 reports absence
-            const code = normalise(line.unitCode);
+            const code = rules_codelists_normalise(line.unitCode);
             if (UNIT_CODES_SET.has(code))
                 continue;
             // A unit word this package can name the code for ("Stk", "hours",
@@ -73081,7 +77214,7 @@ const codelistRules = [
                 rule: "BR-CL-23",
                 field: "BT-130",
                 severity: "fatal",
-                message: `Line ${index + 1} has a unit of measure code (BT-130) of "${code}", which is not in UN/ECE Recommendation 20 (with the Rec 21 extension).${wrongCaseHint(line.unitCode, UNIT_CODES_SET)} The unit is a code, not a word: "hours", "Stk", "each" and "pcs" are all rejected, and so is a valid code in the wrong case.`,
+                message: `Line ${index + 1} has a unit of measure code (BT-130) of "${code}", which is not in UN/ECE Recommendation 20 (with the Rec 21 extension).${rules_codelists_wrongCaseHint(line.unitCode, UNIT_CODES_SET)} The unit is a code, not a word: "hours", "Stk", "each" and "pcs" are all rejected, and so is a valid code in the wrong case.`,
                 fix: resolved
                     ? `Set line.unitCode to "${resolved.code}" (Rec 20: "${resolved.name}"), which is what "${code}" stands for.${resolved.code === "H87" || resolved.code === "C62"
                         ? ' "H87" (piece) and "C62" (one) are both valid for a count; this package reads pieces as H87 and a generic unit as C62.'
@@ -73101,7 +77234,7 @@ const codelistRules = [
         const check = (schemeId, field, who, setter, path) => {
             if (blank(schemeId))
                 return; // BR-62 / BR-63 report absence
-            const code = normalise(schemeId);
+            const code = rules_codelists_normalise(schemeId);
             if (EAS_SCHEME_CODES_SET.has(code) || admitsDiga(inv, ctx, code))
                 return;
             out.push({
@@ -73466,7 +77599,13 @@ const coreRules = [
     // details, so the account identifier inside them is mandatory. An invoice
     // carrying an account name and a BIC but no IBAN trips BR-50 whatever its
     // means code says.
-    (inv) => {
+    (inv, ctx) => {
+        // For imported invoices the syntax binding limits BR-50 to a transfer
+        // account under codes 30/58. A bank identifier alone is not an account.
+        // Network profiles check each original XML group in paymentGroups.
+        if (ctx?.document && (isPeppol(inv) || isXr3Document(inv, ctx) ||
+            !["30", "58"].includes(inv.payment?.meansCode?.trim() ?? "")))
+            return null;
         const payment = inv.payment;
         if (!payment)
             return null;
@@ -73605,7 +77744,6 @@ const coreRules = [
                 return;
             const peppol = isPeppol(inv);
             out.push({
-                ...dateFeedback(setter, value, ctx?.document),
                 rule: peppol ? "PEPPOL-EN16931-F001" : "ATW-DATE-NOT-A-CALENDAR-DATE",
                 field,
                 severity: "fatal",
@@ -73616,6 +77754,7 @@ const coreRules = [
                 example: `"${setter.split(".").pop()}": "2026-07-31"`,
                 xpath,
                 docsUrl: peppol ? `${DOCS}/PEPPOL-EN16931-F001` : DATE_HELP,
+                ...dateFeedback(setter, value, ctx?.document),
             });
         };
         check(inv.issueDate, "BT-2", "invoice issue date", "issueDate", "/ubl:Invoice/cbc:IssueDate");
@@ -73704,23 +77843,27 @@ const creditNoteRules = [
             return null;
         const totals = outcome.totals;
         const negativeLines = totals.lineNetAmounts
-            .map((amount, index) => ({ amount, index }))
+            .map((amount, index) => ({ amount: inv.declaredTotals?.lineNetAmounts?.[index] ?? amount, index }))
             .filter((entry) => entry.amount < 0);
-        const negativeTotal = totals.payableAmount < 0;
+        // A recalculated balance can differ from the stated balance when a
+        // line is wrong. A payment offset is not proof of an inverted credit.
+        const stated = inv.declaredTotals?.payableAmount;
+        const payable = stated ?? totals.payableAmount;
+        const negativeTotal = payable < 0;
         if (negativeLines.length === 0 && !negativeTotal)
             return null;
         const where = negativeLines.length > 0
             ? `line ${negativeLines[0].index + 1} has a net amount (BT-131) of ${negativeLines[0].amount}`
-            : `the amount due for payment (BT-115) is ${totals.payableAmount}`;
+            : `the amount due for payment (BT-115) is ${payable}`;
         return err({
             rule: "ATW-CREDIT-NOTE-NEGATIVE-AMOUNTS",
-            field: ["BT-3", "BT-131"],
+            field: negativeLines.length ? ["BT-3", "BT-131"] : "BT-115",
             severity: "warning",
-            message: `This document is a credit note (BT-3 = "${(inv.invoiceTypeCode ?? "").trim()}") and states negative amounts: ${where}. EN 16931 credit notes carry **positive** amounts — the document type is what conveys the direction of the money, and stating it twice reverses it. A credit note for 500.00 says 500.00; a credit note for −500.00 says the buyer owes 500.00 more, which is an invoice. The two idioms are both lawful separately: a "negative invoice" (BT-3 = "380" with negative amounts) is a different, equally legal construct, and the schematron rejects neither, so no validator will stop this. That is exactly why it is worth saying here.`,
-            fix: 'Make the amounts positive and leave invoiceTypeCode at "381". If you meant a negative invoice instead, set invoiceTypeCode to "380" and keep the negative amounts. Either is fine; both together is not. Whichever you pick, name the invoice being adjusted in precedingInvoices (BT-25) so the receiver can net the two documents.',
-            example: `"invoiceTypeCode": "381", "lines": [{ "quantity": 2, "unitPrice": 250 }]`,
-            xpath: "/ubl:CreditNote/cac:CreditNoteLine/cbc:LineExtensionAmount",
-            docsUrl: LIMITS_DOCS,
+            message: `Check the direction of this credit. ${where}. A negative invoice and a credit note can represent different adjustments.`,
+            fix: "Check the signed return, the amount already applied and the balance. Confirm the document type before changing any signs.",
+            xpath: negativeLines.length ? `/ubl:CreditNote/cac:CreditNoteLine[${negativeLines[0].index + 1}]/cbc:LineExtensionAmount`
+                : "/ubl:CreditNote/cac:LegalMonetaryTotal/cbc:PayableAmount",
+            docsUrl: rule_kit_LIMITS_DOCS,
         });
     },
     // ATW-CREDIT-NOTE-DUE-DATE-UNBOUND: BT-9 with nowhere to go.
@@ -73746,7 +77889,7 @@ const creditNoteRules = [
             fix: 'Supply payment instructions: `payment: { meansCode: "58", iban: "…" }` for a SEPA credit transfer, or "1" if the code is genuinely unknown. XRechnung requires BG-16 anyway under BR-DE-1, so a document that hits this finding is usually one field short of two rules at once. If the credit note is settled by netting rather than by payment, drop dueDate — a date nobody will pay on is worse than no date.',
             example: `"dueDate": "2026-09-08", "payment": { "meansCode": "58", "iban": "DE02120300000000202051" }`,
             xpath: "/ubl:CreditNote/cac:PaymentMeans/cbc:PaymentDueDate",
-            docsUrl: LIMITS_DOCS,
+            docsUrl: rule_kit_LIMITS_DOCS,
         });
     },
     // ATW-CREDIT-NOTE-PROJECT-REFERENCE-UNBOUND: BT-11 does not exist there.
@@ -73769,7 +77912,7 @@ const creditNoteRules = [
             fix: 'Drop projectReference, or move the project identifier somewhere the document can hold it: buyerAccountingReference (BT-19, the buyer\'s cost centre) is the usual home, and contractReference (BT-12) or invoicedObjectIdentifier (BT-18) fit some processes better. If the project reference is load-bearing for your buyer, emit the credit note as CII instead — profile "xrechnung-cii" keeps it.',
             example: `"buyerAccountingReference": "PRJ-ERECHNUNG-2026"`,
             xpath: "/ubl:CreditNote",
-            docsUrl: LIMITS_DOCS,
+            docsUrl: rule_kit_LIMITS_DOCS,
         });
     },
     // A guard, not a rule: BG-3 on a credit note.
@@ -73790,7 +77933,7 @@ const creditNoteRules = [
     // documents. `information` is the flag for "the regulator accepts this and you
     // should still read it" — the same level KoSIT gives BR-DE-TMP-32.
     (inv) => {
-        if (document_type_documentKindOf(inv?.invoiceTypeCode) !== "credit-note")
+        if (documentKindOf(inv?.invoiceTypeCode) !== "credit-note")
             return null;
         if (linesOf(inv).length === 0)
             return null;
@@ -73801,11 +77944,10 @@ const creditNoteRules = [
             rule: "ATW-CREDIT-NOTE-NO-PRECEDING-INVOICE",
             field: ["BG-3", "BT-25"],
             severity: "information",
-            message: 'This credit note names no preceding invoice (BG-3 / BT-25). No rule requires one: BR-DE-26 is often read as demanding it, and it does not — its test fires on the corrected-invoice code 384, on either document type, and never on 381. KoSIT accepts a credit note with no reference, and so does the EN 16931 schematron. What it leaves is a reconciliation problem: the buyer holds a credit with nothing to net it against, and your own VAT return cannot show which supply the adjustment belongs to. A credit note that says what it credits is the ordinary case, which is why this is worth one line of advice at the level the regulator uses for advice.',
-            fix: 'Set precedingInvoices to the invoice being credited — [{ "invoiceNumber": "2026-000142", "issueDate": "2026-08-09" }]. BT-26, the issue date, is optional and worth supplying: it is what lets the buyer find the original after a numbering reset. If the credit note is genuinely standalone (a goodwill credit, a volume rebate over many invoices), leave it out — that is a real case and this finding is advisory for exactly that reason.',
-            example: `"precedingInvoices": [{ "invoiceNumber": "2026-000142", "issueDate": "2026-08-09" }]`,
+            message: "This credit note does not identify an original invoice. The buyer may need that number to apply the credit. BR-DE-26 does not require it for a type 381 credit note.",
+            fix: "If this credit applies to a specific invoice, confirm the original invoice number with the returns or accounts team. Set precedingInvoices with that number and, if known, its issue date. If several invoices could match, wait for confirmation. Standalone credits may omit this reference.",
             xpath: "/ubl:CreditNote/cac:BillingReference/cac:InvoiceDocumentReference/cbc:ID",
-            docsUrl: LIMITS_DOCS,
+            docsUrl: rule_kit_LIMITS_DOCS,
         };
         return finding;
     },
@@ -73899,6 +78041,18 @@ const LEXICAL_SPECS = {
         xpath: "/ubl:Invoice/cac:LegalMonetaryTotal/cbc:TaxInclusiveAmount",
         why: DEC_SPECS[3].why,
     },
+    "BT-113": {
+        rule: "BR-DEC-16",
+        label: "Paid amount",
+        xpath: "/ubl:Invoice/cac:LegalMonetaryTotal/cbc:PrepaidAmount",
+        why: "A deposit reduces the balance due. Check its value against the payment record.",
+    },
+    "BT-114": {
+        rule: "BR-DEC-17",
+        label: "Rounding amount",
+        xpath: "/ubl:Invoice/cac:LegalMonetaryTotal/cbc:PayableRoundingAmount",
+        why: "Rounding changes how much the buyer should pay.",
+    },
     "BT-115": {
         rule: "BR-DEC-18",
         label: "Amount due for payment",
@@ -73944,7 +78098,7 @@ const decimalRules = [
             message: `An amount on this invoice, or a total computed from its amounts, is ${String(outcome.error.amount)}, beyond the ${max} this library can compute with exactly. This is not a rule of the regulation — EN 16931 sets no maximum — but past that size a JavaScript number cannot hold every cent, so the totals would be silently wrong. The usual cause is not a genuinely huge invoice but a unit slip: a price in cents where euros were meant, a quantity multiplied twice, or an amount parsed from a string with its decimal separator dropped.`,
             fix: `Check the line quantities (BT-129), prices (BT-146) and allowance or charge amounts for a value in the wrong unit. If the invoice really is this large, split it: no single amount or total may exceed ${max} in absolute value.`,
             example: `"lines": [{ "quantity": 3, "unitPrice": 1250.00 }]`,
-            docsUrl: LIMITS_DOCS,
+            docsUrl: rule_kit_LIMITS_DOCS,
         });
     },
     // ATW-DECLARED-TOTAL-NOT-FINITE: ours, not the regulator's.
@@ -73971,7 +78125,7 @@ const decimalRules = [
                 fix: `Trace where declaredTotals.${String(spec.key)} is computed and guard the inputs — Number.isFinite() on the result before assigning it is usually enough. If you only wanted the library's own totals, drop declaredTotals entirely: generation always emits computed values regardless of what you declare.`,
                 example: `"declaredTotals": { "${String(spec.key)}": 1785.00 }`,
                 xpath: spec.xpath,
-                docsUrl: LIMITS_DOCS,
+                docsUrl: rule_kit_LIMITS_DOCS,
             }));
         }
         return out;
@@ -74024,7 +78178,7 @@ const decimalRules = [
                         : `Write the amount as a plain decimal number — digits, an optional leading minus, and at most one dot. No currency symbol, no thousands separator, no spaces; the currency is carried by @currencyID (UBL) or by BT-5 (CII), not by the amount.`,
                 example: `<${element}>1891.79</${element}>`,
                 xpath: defect.xpath,
-                docsUrl: LIMITS_DOCS,
+                docsUrl: rule_kit_LIMITS_DOCS,
             }));
         }
         return out;
@@ -74044,11 +78198,8 @@ const decimalRules = [
     // rule looks at. The two parsers now count the digits at the point of
     // reading, into `declaredTotals.overPrecise`, and this reports them.
     //
-    // The rule ids are the ones this build already ships, mapped by business
-    // term. A term with no id here — BT-111, BT-113, BT-114 — records nothing
-    // rather than borrowing a neighbour's id: a confidently wrong rule id sends
-    // the reader to the wrong page of the standard, and is worse than silence
-    // that the CHANGELOG names.
+    // BT-113/114 also have numeric rules for JSON amounts. Report only
+    // once when the numeric value itself already has excess precision.
     (inv) => {
         const raw = inv.declaredTotals?.overPrecise;
         if (!Array.isArray(raw))
@@ -74062,6 +78213,10 @@ const decimalRules = [
                 continue;
             const spec = LEXICAL_SPECS[String(entry.field)];
             if (!spec)
+                continue;
+            const settlement = entry.field === "BT-113" ? inv.paidAmount
+                : entry.field === "BT-114" ? inv.roundingAmount : undefined;
+            if (typeof settlement === "number" && Number.isFinite(settlement) && decimalPlaces(settlement) > 2)
                 continue;
             const decimals = entry.decimals;
             if (typeof decimals !== "number" || !Number.isFinite(decimals) || decimals <= 2) {
@@ -74077,8 +78232,12 @@ const decimalRules = [
                 rule: spec.rule,
                 field: entry.field,
                 severity: "fatal",
-                message: `The allowed maximum number of decimals for the ${spec.label} (${entry.field}) is 2, but the document writes${where} ${JSON.stringify(text)}, which has ${decimals}. BR-DEC rules are measured on the serialised value, not on the number behind it: trailing zeros count, so ${JSON.stringify(text)} fails even though it is arithmetically identical to a two-decimal amount and every total in the document still balances. ${spec.why}`,
-                fix: `Serialise the amount with exactly two decimal places. This is almost always a formatting setting rather than a data problem — a ledger or ORM emitting its native decimal scale (six places is the usual default) straight into the XML. Fixing it at the point of serialisation fixes every amount in the document at once.`,
+                message: /[ \t\r\n]$/.test(text)
+                    ? `The ${spec.label} (${entry.field})${where} has whitespace after the decimal digits. The receiver counts every character after the decimal point and allows at most two.`
+                    : `The allowed maximum number of decimals for the ${spec.label} (${entry.field}) is 2, but the document writes${where} ${JSON.stringify(text)}, which has ${decimals}. BR-DEC rules are measured on the serialised value, not on the number behind it: trailing zeros count, so ${JSON.stringify(text)} fails even though it is arithmetically identical to a two-decimal amount and every total in the document still balances. ${spec.why}`,
+                fix: /[ \t\r\n]$/.test(text)
+                    ? "Remove trailing whitespace from the exported amount and check the decimal places again."
+                    : `Serialise the amount with exactly two decimal places. This is almost always a formatting setting rather than a data problem — a ledger or ORM emitting its native decimal scale (six places is the usual default) straight into the XML. Fixing it at the point of serialisation fixes every amount in the document at once.`,
                 example: `<${(typeof entry.xpath === "string" ? entry.xpath : "").split("/").pop() || "Amount"}>${text.split(".")[0] ?? "0"}.00</${(typeof entry.xpath === "string" ? entry.xpath : "").split("/").pop() || "Amount"}>`,
                 xpath: typeof entry.xpath === "string" ? entry.xpath : spec.xpath,
                 docsUrl: `${DOCS}/${spec.rule}`,
@@ -74120,629 +78279,6 @@ const decimalRules = [
         return out;
     },
 ];
-
-;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/payment-means.js
-
-/**
- * The payment means code (BT-81), inferred from the payment account.
- *
- * BR-49 (and XRechnung's BR-DE-1) make a means code mandatory, and a caller
- * who has an IBAN has no reason to know that UNTDID 4461 wants "58" for it.
- * The account already says what kind of payment it is, so when the code is
- * left out it is filled in from the account, and reported, and never when it
- * is stated.
- *
- * Only a code that is *absent* (`undefined`) is inferred. An empty string is
- * an explicit value, as it is everywhere in this model, and BR-49 judges it:
- * that is also what a document read from XML carries when its payment means
- * code is missing, so `validate()` on a file is untouched by this module.
- */
-/**
- * IBAN country prefixes in the SEPA schemes' geographical scope, from the
- * IBAN column of EPC409-09 "EPC list of Countries in the SEPA Schemes'
- * Geographical Scope", version 8.0, issued 24 December 2025. It is a list of
- * prefixes rather than countries because territories bank under their
- * parent's: Åland under FI, the French overseas departments and collectivities
- * under FR, Guernsey, Jersey and the Isle of Man under GB. Albania, Moldova,
- * Montenegro and North Macedonia joined with an operational readiness date of
- * 5 October 2025, Serbia with one of May 2026.
- */
-const SEPA_IBAN_COUNTRIES = new Set([
-    "AD", "AL", "AT", "BE", "BG", "CH", "CY", "CZ", "DE", "DK", "EE", "ES",
-    "FI", "FR", "GB", "GI", "GR", "HR", "HU", "IE", "IS", "IT", "LI", "LT",
-    "LU", "LV", "MC", "MD", "ME", "MK", "MT", "NL", "NO", "PL", "PT", "RO",
-    "RS", "SE", "SI", "SK", "SM", "VA",
-]);
-const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
-const given = (value) => value !== undefined && value !== null && String(value).trim() !== "";
-/** The two-letter country prefix of an IBAN, or "" when it has none. */
-const ibanCountry = (iban) => {
-    if (typeof iban !== "string")
-        return "";
-    const prefix = iban.replace(/\s+/g, "").slice(0, 2).toUpperCase();
-    return /^[A-Z]{2}$/.test(prefix) ? prefix : "";
-};
-/**
- * The code the payment instructions imply, or undefined when there is nothing
- * to infer: no payment group, a stated code, or neither a mandate nor an IBAN.
- *
- * A mandate reference means the seller collects, so it decides first: `59`,
- * SEPA direct debit, which exists in euro only, or `49`, direct debit, for
- * any other currency or a debited account outside SEPA. Otherwise an IBAN
- * means the buyer pays: `58`, SEPA credit transfer, in euro to a SEPA
- * account, or `30`, credit transfer, for everything else.
- */
-function payment_means_inferPaymentMeans(input) {
-    if (!isObject(input))
-        return undefined;
-    const payment = input.payment;
-    if (!isObject(payment) || payment.meansCode !== undefined)
-        return undefined;
-    const currency = typeof input.currency === "string" ? input.currency.trim().toUpperCase() : "";
-    const debit = payment.directDebit;
-    if (isObject(debit) && given(debit.mandateReference)) {
-        const country = ibanCountry(debit.debitedAccount);
-        const sepa = currency === "EUR" && (country === "" || SEPA_IBAN_COUNTRIES.has(country));
-        return { code: sepa ? "59" : "49", currency, country, mandate: true };
-    }
-    if (given(payment.iban)) {
-        const country = ibanCountry(payment.iban);
-        const sepa = currency === "EUR" && SEPA_IBAN_COUNTRIES.has(country);
-        return { code: sepa ? "58" : "30", currency, country, mandate: false };
-    }
-    return undefined;
-}
-/** The input with the inferred code written in. The same object when nothing is inferred. */
-function payment_means_expandPaymentMeans(input) {
-    const inference = payment_means_inferPaymentMeans(input);
-    if (!inference)
-        return input;
-    return { ...input, payment: { ...input.payment, meansCode: inference.code } };
-}
-const MEANS_NAMES = {
-    "58": "SEPA credit transfer",
-    "30": "credit transfer",
-    "59": "SEPA direct debit",
-    "49": "direct debit",
-};
-/** Why the inference came out as it did, in one clause. */
-function because(inference) {
-    const { code, currency, country, mandate } = inference;
-    const shown = currency === "" ? "not stated" : currency;
-    if (mandate) {
-        if (code === "59") {
-            return `the payment instructions carry a direct-debit mandate reference (BT-89) and the invoice is in euro${country === "" ? "" : `, debiting an account in ${country}, which takes part in the SEPA scheme`}`;
-        }
-        return `the payment instructions carry a direct-debit mandate reference (BT-89), but ${currency !== "EUR"
-            ? `the invoice currency (BT-5) is ${shown}, and SEPA direct debits are in euro only`
-            : `the debited account's country, ${country}, is not in the SEPA scheme`}`;
-    }
-    if (code === "58") {
-        return `there is an IBAN (BT-84), the invoice currency (BT-5) is EUR, and the IBAN's country, ${country}, takes part in the SEPA scheme`;
-    }
-    return `there is an IBAN (BT-84), but ${currency !== "EUR"
-        ? `the invoice currency (BT-5) is ${shown}, and SEPA credit transfers are in euro only`
-        : country === ""
-            ? "it does not start with a country code"
-            : `its country, ${country}, is not in the SEPA scheme`}`;
-}
-/** The `ATW-PAYMENT-MEANS-INFERRED` note for an inference. */
-function payment_means_paymentMeansNote(input, inference) {
-    const { code } = inference;
-    return {
-        rule: "ATW-PAYMENT-MEANS-INFERRED",
-        field: "BT-81",
-        severity: "information",
-        message: `payment.meansCode was not given, so the payment means type code (BT-81) was set to "${code}", ${MEANS_NAMES[code]}: ${because(inference)}. This is the code validateInput judged and the generators write.`,
-        fix: "Nothing needs fixing. If the buyer should pay another way, state payment.meansCode yourself; a stated code is never replaced.",
-        example: inference.mandate
-            ? `"payment": { "meansCode": "${code}", "directDebit": { "mandateReference": "MANDAT-2026-01" } }`
-            : `"payment": { "meansCode": "${code}", "iban": "DE02120300000000202051" }`,
-        xpath: `${xpathRoot(input)}/cac:PaymentMeans/cbc:PaymentMeansCode`,
-        docsUrl: "https://github.com/attestwire/en16931#not-implemented-yet",
-    };
-}
-
-;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/vat-scenarios.js
-/**
- * VAT scenarios: the business fact in, the EN 16931 codes out.
- *
- * VAT category and exemption logic is a recurring theme in the CEN and KoSIT
- * rule trackers, and the reason is that the input asks the wrong question. A
- * developer knows that the customer is a business in France; the standard
- * wants `AE`, `VATEX-EU-AE` and "Autoliquidation", and the rules that check
- * them (BR-AE-02, -05, -10) only say afterwards which of the three was wrong. A scenario is asked for instead, and everything below derives the
- * codes from it. `validateInput` and both generators run this first, so a
- * scenario and the codes it stands for produce the same document, byte for
- * byte.
- *
- * Nothing here is a tax engine. The caller decides which scenario applies;
- * this module only refuses to let a correct decision be encoded wrongly.
- * Rates are never guessed: `"domestic"` takes the caller's rate or reports
- * that there is none.
- *
- * WHERE EACH CODE AND TEXT COMES FROM
- *
- * Cross-border scenarios (the codes are the CEF VATEX list's own, and its
- * descriptions say "Only use with VAT category code AE / K / G"):
- *   - Reverse charge: "Reverse charge" is the mention Article 226(11a) of
- *     Directive 2006/112/EC prescribes; "Steuerschuldnerschaft des
- *     Leistungsempfängers" is § 14a Abs. 5 UStG's; "Autoliquidation" is
- *     article 242 nonies A, I-13° of annexe II to the CGI.
- *   - Intra-community supply and export: an exempt supply's invoice has to
- *     say that it is exempt (§ 14 Abs. 4 Satz 1 Nr. 8 UStG) or cite the
- *     exempting provision (article 242 nonies A, I-12° annexe II CGI:
- *     article 262 ter I for intra-community supplies, 262 I for exports). The
- *     English texts are the standard ones BR-IC-10 and BR-G-10 name, and the
- *     same as `DEFAULT_EXEMPTION_REASONS`.
- *
- * Small-business exemption, established 2026-09-25 (the README's "Say what
- * happened, not the code" section records the same):
- *   - Germany. Category E, rate 0, no BT-121 code, because the VATEX list has
- *     no German code. Category E is KoSIT's own answer: XRechnung change
- *     request #32, implemented in XRechnung 1.2, specifies BT-118 "E", BT-119
- *     0 and a BT-120 text for § 19 UStG
- *     (https://projekte.kosit.org/xrechnung/xrechnung/-/issues/32). Since
- *     1 January 2025 § 19 Abs. 1 UStG says outright that the turnover "ist
- *     steuerfrei", so E (exempt) is also what the law says. The text follows
- *     the most authoritative source on invoice wording rather than KoSIT's
- *     2018 wording ("Kein Ausweis von Umsatzsteuer, da Kleinunternehmer gemäß
- *     § 19 UStG") or the common "Gemäß § 19 UStG wird keine Umsatzsteuer
- *     berechnet.", both written for the old regime, in which the tax was
- *     merely not levied: § 34a Satz 1 Nr. 5 UStDV requires a note "dass für
- *     die Lieferung oder sonstige Leistung die Steuerbefreiung für
- *     Kleinunternehmer gilt", and the BMF letter of 18 March 2025 (III C 3 -
- *     S 7360/00027/044/105, UStAE 14.7a Abs. 1) accepts any wording that
- *     names that exemption unambiguously. The text below names it in the
- *     regulation's own words.
- *   - France. Category E, `VATEX-FR-FRANCHISE` ("France domestic VAT franchise
- *     in base" in the CEF VATEX list, which this build ships for BR-CL-22),
- *     and the mention BOFiP BOI-TVA-DECLA-40-10-20 § 50 prescribes, "TVA non
- *     applicable, article 293 B du CGI". No French rule ties the code to a
- *     category (the FNFE-MPE BR-FR schematrons do not mention it), so EN
- *     16931 decides: BR-Z-10 forbids any exemption reason on Z, and BR-O-10
- *     requires O's to mean "not subject to VAT", which leaves E. One vendor's
- *     documentation maps the franchise to Z; carrying the code there fails
- *     BR-Z-10, so that is not followed.
- *   - Anywhere else: refused with `ATW-VAT-SCENARIO-UNSUPPORTED`, because each
- *     member state's scheme has its own wording, and guessing it is how a
- *     wrong invoice gets written with confidence.
- */
-/** The five scenarios, in the order the README lists them. */
-const VAT_SCENARIOS = Object.freeze([
-    "domestic",
-    "intra-eu-goods",
-    "intra-eu-services",
-    "export",
-    "small-business-exemption",
-]);
-const SCENARIO_SET = new Set(VAT_SCENARIOS);
-/** True for one of the five scenario names, exactly as written. */
-const isVatScenario = (value) => typeof value === "string" && SCENARIO_SET.has(value);
-/** The VAT category each scenario stands for. */
-const SCENARIO_CATEGORY = {
-    domestic: "S",
-    "intra-eu-goods": "K",
-    "intra-eu-services": "AE",
-    export: "G",
-    "small-business-exemption": "E",
-};
-/** What each scenario means, for messages. */
-const SCENARIO_MEANING = {
-    domestic: "a taxed supply inside the seller's own country",
-    "intra-eu-goods": "goods sent to a VAT-registered business in another EU member state",
-    "intra-eu-services": "a service to a business in another EU member state, which accounts for the VAT itself",
-    export: "goods leaving the EU",
-    "small-business-exemption": "the seller's small-business exemption",
-};
-/**
- * Categories whose rate is fixed at zero (BR-IC-05, BR-AE-05, BR-G-05,
- * BR-E-05). A scenario for one of them writes `vatRate: 0` when the item
- * states none; a stated rate is kept, and the `-05` rule judges it.
- */
-const ZERO_RATED = new Set(["K", "AE", "G", "E"]);
-/** German for a seller in DE or AT, French for FR, English otherwise. */
-const scenarioLanguage = (sellerCountry) => sellerCountry === "DE" || sellerCountry === "AT"
-    ? "de"
-    : sellerCountry === "FR"
-        ? "fr"
-        : "en";
-const LANGUAGE_NAMES = {
-    de: "German",
-    fr: "French",
-    en: "English",
-};
-/** The three cross-border scenarios' codes and texts. Sources: module comment. */
-const CROSS_BORDER = {
-    "intra-eu-goods": {
-        code: "VATEX-EU-IC",
-        text: {
-            en: "Intra-Community supply",
-            de: "Steuerfreie innergemeinschaftliche Lieferung",
-            fr: "Exonération de TVA, article 262 ter I du CGI",
-        },
-    },
-    "intra-eu-services": {
-        code: "VATEX-EU-AE",
-        text: {
-            en: "Reverse charge",
-            de: "Steuerschuldnerschaft des Leistungsempfängers",
-            fr: "Autoliquidation",
-        },
-    },
-    export: {
-        code: "VATEX-EU-G",
-        text: {
-            en: "Export outside the EU",
-            de: "Steuerfreie Ausfuhrlieferung",
-            fr: "Exonération de TVA, article 262 I du CGI",
-        },
-    },
-};
-/**
- * The small-business exemptions this build implements, by the seller's
- * country (BT-40). Sources and the reasoning behind each: module comment.
- */
-const SMALL_BUSINESS_EXEMPTIONS = {
-    DE: {
-        text: "Steuerbefreiung für Kleinunternehmer gemäß § 19 UStG",
-        scheme: "§ 19 UStG",
-    },
-    FR: {
-        code: "VATEX-FR-FRANCHISE",
-        text: "TVA non applicable, article 293 B du CGI",
-        scheme: "the franchise en base, article 293 B du CGI",
-    },
-};
-/**
- * The exemption a scenario states for a seller in `sellerCountry`.
- * Undefined for `"domestic"`, whose category S carries none (BR-S-10), and for
- * a small business outside the countries above.
- */
-function scenarioExemption(scenario, sellerCountry) {
-    if (scenario === "domestic")
-        return undefined;
-    if (scenario === "small-business-exemption") {
-        const exemption = SMALL_BUSINESS_EXEMPTIONS[sellerCountry];
-        if (!exemption)
-            return undefined;
-        return exemption.code === undefined
-            ? { text: exemption.text }
-            : { code: exemption.code, text: exemption.text };
-    }
-    const entry = CROSS_BORDER[scenario];
-    return { code: entry.code, text: entry.text[scenarioLanguage(sellerCountry)] };
-}
-const vat_scenarios_isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
-/** Null and undefined both mean "not stated", as JSON callers use them. */
-const stated = (value) => value !== undefined && value !== null;
-const carriesScenario = (entry) => vat_scenarios_isObject(entry) && entry.vatScenario !== undefined;
-/** True when the input, one of its lines or one of its allowances or charges carries `vatScenario`. */
-function hasVatScenario(input) {
-    if (!vat_scenarios_isObject(input))
-        return false;
-    if (input.vatScenario !== undefined)
-        return true;
-    for (const list of [input.lines, input.allowances, input.charges]) {
-        if (Array.isArray(list) && list.some(carriesScenario))
-            return true;
-    }
-    return false;
-}
-const normaliseCountry = (value) => typeof value === "string" ? value.trim().toUpperCase() : "";
-/**
- * Work out what the scenarios on this input say, item by item, without writing
- * anything. Never throws: anything that is not the shape it expects is left
- * for the rules to report.
- */
-function planVatScenarios(input) {
-    const facts = input;
-    const sellerCountry = normaliseCountry(facts?.seller?.address?.countryCode);
-    const plan = {
-        present: hasVatScenario(facts),
-        invoiceScenario: vat_scenarios_isObject(facts) ? facts.vatScenario : undefined,
-        sellerCountry,
-        language: scenarioLanguage(sellerCountry),
-        items: [],
-        fills: {},
-    };
-    if (!plan.present || !vat_scenarios_isObject(facts))
-        return plan;
-    const invoiceGiven = stated(plan.invoiceScenario);
-    const lists = [
-        ["line", facts.lines],
-        ["allowance", facts.allowances],
-        ["charge", facts.charges],
-    ];
-    for (const [kind, list] of lists) {
-        if (!Array.isArray(list))
-            continue;
-        list.forEach((entry, index) => {
-            if (!vat_scenarios_isObject(entry))
-                return;
-            const ownGiven = stated(entry.vatScenario);
-            if (!ownGiven && !invoiceGiven)
-                return;
-            const scenario = ownGiven ? entry.vatScenario : plan.invoiceScenario;
-            const item = {
-                kind,
-                index,
-                scenario,
-                inherited: !ownGiven,
-                outcome: "unknown",
-                rateFilled: false,
-            };
-            const statedCategory = entry.vatCategory;
-            if (stated(statedCategory))
-                item.stated = statedCategory;
-            if (isVatScenario(scenario)) {
-                const category = SCENARIO_CATEGORY[scenario];
-                item.category = category;
-                if (scenario === "small-business-exemption" &&
-                    SMALL_BUSINESS_EXEMPTIONS[sellerCountry] === undefined) {
-                    item.outcome = "unsupported";
-                }
-                else if (!stated(statedCategory)) {
-                    item.outcome = "applied";
-                }
-                else if (statedCategory === category) {
-                    item.outcome = "agrees";
-                }
-                else {
-                    item.outcome = item.inherited ? "overridden" : "conflict";
-                }
-                if ((item.outcome === "applied" || item.outcome === "agrees") &&
-                    ZERO_RATED.has(category) &&
-                    entry.vatRate === undefined) {
-                    item.rateFilled = true;
-                }
-            }
-            plan.items.push(item);
-        });
-    }
-    // BT-120 and BT-121 are per breakdown group, that is per category, so a
-    // category's exemption is filled once, from the scenario that produced it.
-    // Each half is filled only where the caller left it out: a stated code or
-    // text always wins. A stated code other than the scenario's means the caller
-    // has a different exemption in mind, so the scenario's text is not put
-    // beside it either.
-    const codes = facts.vatExemptionReasonCodes;
-    const texts = facts.vatExemptionReasons;
-    const codesWritable = codes === undefined || vat_scenarios_isObject(codes);
-    const textsWritable = texts === undefined || vat_scenarios_isObject(texts);
-    for (const item of plan.items) {
-        if (item.outcome !== "applied" && item.outcome !== "agrees")
-            continue;
-        const category = item.category;
-        if (category in plan.fills)
-            continue;
-        const exemption = scenarioExemption(item.scenario, sellerCountry);
-        if (!exemption)
-            continue;
-        const statedCode = vat_scenarios_isObject(codes) ? codes[category] : undefined;
-        const statedText = vat_scenarios_isObject(texts) ? texts[category] : undefined;
-        const fill = {};
-        if (exemption.code !== undefined && statedCode === undefined && codesWritable) {
-            fill.code = exemption.code;
-        }
-        const codeAgrees = statedCode === undefined ||
-            (typeof statedCode === "string" &&
-                exemption.code !== undefined &&
-                statedCode.trim().toUpperCase() === exemption.code);
-        if (statedText === undefined && codeAgrees && textsWritable)
-            fill.text = exemption.text;
-        if (fill.code !== undefined || fill.text !== undefined)
-            plan.fills[category] = fill;
-    }
-    return plan;
-}
-// ---------------------------------------------------------------------------
-// Writing the explicit invoice
-// ---------------------------------------------------------------------------
-const itemKey = (kind, index) => `${kind}:${index}`;
-/** True when the scenario's codes go on this item. */
-const takesScenario = (item) => item.outcome === "applied" || item.outcome === "agrees";
-function rewriteEntry(entry, item) {
-    if (!vat_scenarios_isObject(entry))
-        return entry;
-    if (entry.vatScenario === undefined && (!item || !takesScenario(item)))
-        return entry;
-    const { vatScenario: _dropped, ...rest } = entry;
-    if (!item || !takesScenario(item))
-        return rest;
-    const next = { ...rest, vatCategory: item.category };
-    if (item.rateFilled)
-        next.vatRate = 0;
-    return next;
-}
-/** The input with the plan written into it. The same object when there is nothing to write. */
-function explicitInvoice(input, plan) {
-    if (!plan.present || !vat_scenarios_isObject(input))
-        return input;
-    const facts = input;
-    const items = new Map(plan.items.map((item) => [itemKey(item.kind, item.index), item]));
-    const rewrite = (kind, list) => Array.isArray(list)
-        ? list.map((entry, index) => rewriteEntry(entry, items.get(itemKey(kind, index))))
-        : list;
-    const { vatScenario: _dropped, ...rest } = facts;
-    const out = { ...rest, lines: rewrite("line", facts.lines) };
-    if (facts.allowances !== undefined)
-        out.allowances = rewrite("allowance", facts.allowances);
-    if (facts.charges !== undefined)
-        out.charges = rewrite("charge", facts.charges);
-    const codes = {};
-    const texts = {};
-    for (const [category, fill] of Object.entries(plan.fills)) {
-        if (fill?.code !== undefined)
-            codes[category] = fill.code;
-        if (fill?.text !== undefined)
-            texts[category] = fill.text;
-    }
-    if (Object.keys(codes).length > 0) {
-        out.vatExemptionReasonCodes = { ...facts.vatExemptionReasonCodes, ...codes };
-    }
-    if (Object.keys(texts).length > 0) {
-        out.vatExemptionReasons = { ...facts.vatExemptionReasons, ...texts };
-    }
-    return out;
-}
-/**
- * The explicit invoice a scenario input stands for, and nothing else. This is
- * what the generators call: the same writing as `applyVatScenarios`, without
- * building the notes they would throw away.
- */
-function expandVatScenarios(input) {
-    if (!hasVatScenario(input))
-        return input;
-    return explicitInvoice(input, planVatScenarios(input));
-}
-// ---------------------------------------------------------------------------
-// Notes: what was filled in, as `information` findings
-// ---------------------------------------------------------------------------
-const vat_scenarios_LIMITS_DOCS = "https://github.com/attestwire/en16931#not-implemented-yet";
-const CATEGORY_LABELS = {
-    S: "standard rated",
-    K: "intra-community supply",
-    AE: "reverse charge",
-    G: "export outside the EU",
-    E: "exempt from VAT",
-};
-/** "a", "a and b", "a, b and c". */
-const joinWords = (words) => words.length <= 1
-    ? words.join("")
-    : `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}`;
-/** "line 1", "lines 1 and 2", "the document level charge charges[0]", joined. */
-function describeItems(items) {
-    const parts = [];
-    const lines = items.filter((item) => item.kind === "line").map((item) => String(item.index + 1));
-    if (lines.length > 0)
-        parts.push(`${lines.length === 1 ? "line" : "lines"} ${joinWords(lines)}`);
-    for (const kind of ["allowance", "charge"]) {
-        const paths = items
-            .filter((item) => item.kind === kind)
-            .map((item) => `${kind}s[${item.index}]`);
-        if (paths.length > 0) {
-            parts.push(`the document level ${kind}${paths.length === 1 ? "" : "s"} ${joinWords(paths)}`);
-        }
-    }
-    return joinWords(parts);
-}
-/** The business terms for an item's category and rate. */
-const TERMS = {
-    line: { category: "BT-151", rate: "BT-152" },
-    allowance: { category: "BT-95", rate: "BT-96" },
-    charge: { category: "BT-102", rate: "BT-103" },
-};
-/** "vatScenario "x" (what it means)", naming the scheme for a small business. */
-function scenarioPhrase(scenario, sellerCountry) {
-    const scheme = SMALL_BUSINESS_EXEMPTIONS[sellerCountry]?.scheme;
-    const meaning = scenario === "small-business-exemption" && scheme
-        ? `${SCENARIO_MEANING[scenario]}, ${scheme}`
-        : SCENARIO_MEANING[scenario];
-    return `vatScenario "${scenario}" (${meaning})`;
-}
-/**
- * One `ATW-VAT-SCENARIO-APPLIED` note per scenario that filled anything in,
- * listing each field it filled. `validateInput` reports the same notes as
- * `information`, which never affects `valid`.
- */
-function scenarioNotes(input, plan) {
-    if (!plan.present)
-        return [];
-    const notes = [];
-    for (const scenario of VAT_SCENARIOS) {
-        const active = plan.items.filter((item) => item.scenario === scenario && takesScenario(item));
-        if (active.length === 0)
-            continue;
-        const category = SCENARIO_CATEGORY[scenario];
-        const categoryFilled = active.filter((item) => item.outcome === "applied");
-        const rateFilled = active.filter((item) => item.rateFilled);
-        const fill = plan.fills[category];
-        if (categoryFilled.length === 0 && rateFilled.length === 0 && !fill)
-            continue;
-        const filled = [];
-        const fields = new Set();
-        // Category and rate on the same items read as one clause, which is the
-        // ordinary case: an item that states neither gets both.
-        const together = categoryFilled.length > 0 &&
-            categoryFilled.length === rateFilled.length &&
-            categoryFilled.every((item) => item.rateFilled);
-        if (categoryFilled.length > 0) {
-            filled.push(`vatCategory "${category}" (${CATEGORY_LABELS[category]})${together ? " and vatRate 0" : ""} on ${describeItems(categoryFilled)}${scenario === "domestic" ? ", at the rate each states" : ""}`);
-            for (const item of categoryFilled)
-                fields.add(TERMS[item.kind].category);
-        }
-        if (rateFilled.length > 0) {
-            if (!together)
-                filled.push(`vatRate 0 on ${describeItems(rateFilled)}`);
-            for (const item of rateFilled)
-                fields.add(TERMS[item.kind].rate);
-        }
-        if (fill?.code !== undefined) {
-            filled.push(`vatExemptionReasonCodes.${category} "${fill.code}" (BT-121)`);
-            fields.add("BT-121");
-        }
-        if (fill?.text !== undefined) {
-            filled.push(`vatExemptionReasons.${category} "${fill.text}" (BT-120)`);
-            fields.add("BT-120");
-        }
-        const language = fill?.text === undefined
-            ? ""
-            : ` The text is in ${LANGUAGE_NAMES[plan.language]} because ${plan.sellerCountry === ""
-                ? "the invoice states no seller country (BT-40)"
-                : `the seller's country (BT-40) is ${plan.sellerCountry}`}${plan.language === "en" ? "; German is used for DE and AT, French for FR" : ""}.`;
-        const exampleParts = [`"vatCategory": "${category}"`];
-        if (rateFilled.length > 0)
-            exampleParts.push(`"vatRate": 0`);
-        const example = [
-            ...exampleParts,
-            ...(fill?.code === undefined ? [] : [`"vatExemptionReasonCodes": { "${category}": "${fill.code}" }`]),
-            ...(fill?.text === undefined ? [] : [`"vatExemptionReasons": { "${category}": "${fill.text}" }`]),
-        ].join(", ");
-        notes.push({
-            rule: "ATW-VAT-SCENARIO-APPLIED",
-            field: [...fields],
-            severity: "information",
-            message: `${scenarioPhrase(scenario, plan.sellerCountry)} was turned into codes. Filled in: ${joinWords(filled)}.${language} These are the codes validateInput judged and the generators write, and applyVatScenarios returns them as an explicit invoice.`,
-            fix: `Nothing needs fixing. To write something else, state it yourself: an explicit vatCategory, vatRate, vatExemptionReasons.${category} or vatExemptionReasonCodes.${category} always wins over a scenario.`,
-            example,
-            docsUrl: vat_scenarios_LIMITS_DOCS,
-        });
-    }
-    return notes;
-}
-/**
- * Turn every `vatScenario` into the codes it stands for.
- *
- * Returns the explicit invoice, with no `vatScenario` left in it, and one
- * `information` note (`ATW-VAT-SCENARIO-APPLIED`) per scenario that filled
- * anything in. Pure: the input is not modified, and an input with no
- * `vatScenario` anywhere comes back as the very same object with no notes.
- *
- * What each scenario fills, where the item does not state it already:
- *
- * | scenario | category | rate | BT-121 | BT-120 |
- * |---|---|---|---|---|
- * | `"domestic"` | S | yours; never guessed | — | — |
- * | `"intra-eu-goods"` | K | 0 | VATEX-EU-IC | e.g. "Intra-Community supply" |
- * | `"intra-eu-services"` | AE | 0 | VATEX-EU-AE | e.g. "Reverse charge" |
- * | `"export"` | G | 0 | VATEX-EU-G | e.g. "Export outside the EU" |
- * | `"small-business-exemption"` | E | 0 | VATEX-FR-FRANCHISE in France | § 19 UStG / art. 293 B CGI wording |
- *
- * Explicit values always win: a stated `vatCategory`, `vatRate`,
- * `vatExemptionReasons` entry or `vatExemptionReasonCodes` entry is kept. An
- * item whose own `vatScenario` and own `vatCategory` disagree keeps its
- * category, gets nothing from the scenario, and is the fatal
- * `ATW-VAT-SCENARIO-CONFLICT` in `validateInput`. Missing facts (a VAT
- * identifier, the deliver-to country, a domestic rate) are not filled or
- * invented: `validateInput` reports each as `ATW-VAT-SCENARIO-FACT-MISSING`,
- * so the returned invoice may still be incomplete, and is typed as the
- * explicit form it will be once they are supplied.
- */
-function vat_scenarios_applyVatScenarios(input) {
-    const plan = planVatScenarios(input);
-    return { invoice: explicitInvoice(input, plan), notes: scenarioNotes(input, plan) };
-}
 
 ;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/rules-defaults.js
 
@@ -74930,7 +78466,7 @@ const defaultsRules = [
                     : "; every line states its own category or scenario, so nothing depends on it, but it is still a mistake in the input"}.`,
                 fix: `${guess ? `Did you mean "${guess}"? ` : ""}Set vatScenario to one of the five, or remove it and state vatCategory (and vatRate) on each line.`,
                 example: `"vatScenario": "${guess ?? "domestic"}"`,
-                docsUrl: LIMITS_DOCS,
+                docsUrl: rule_kit_LIMITS_DOCS,
             });
         }
         for (const item of plan.items) {
@@ -74947,7 +78483,7 @@ const defaultsRules = [
                 fix: `${guess ? `Did you mean "${guess}"? ` : ""}Set ${pathOf(item)}.vatScenario to one of the five, or remove it and state vatCategory (and vatRate) yourself.`,
                 example: `"vatScenario": "${guess ?? "domestic"}"`,
                 ...(lineXpath(inv, item, "cbc:ID") ? { xpath: lineXpath(inv, item, "cbc:ID") } : {}),
-                docsUrl: LIMITS_DOCS,
+                docsUrl: rule_kit_LIMITS_DOCS,
             });
         }
         return out;
@@ -74978,7 +78514,7 @@ const defaultsRules = [
                 fix: `Remove one of the two from ${pathOf(item)}: drop vatCategory to let the scenario decide the code, or drop vatScenario if ${quote(item.stated)} is what you meant.`,
                 example: `"vatScenario": "${scenario}"`,
                 ...(lineXpath(inv, item, "cbc:ID") ? { xpath: lineXpath(inv, item, "cbc:ID") } : {}),
-                docsUrl: LIMITS_DOCS,
+                docsUrl: rule_kit_LIMITS_DOCS,
             });
         }
         return out;
@@ -75005,7 +78541,7 @@ const defaultsRules = [
                 fix: 'Set seller.address.countryCode, e.g. "DE" or "FR". The scenario is implemented for sellers in Germany (§ 19 UStG) and France (franchise en base).',
                 example: `"seller": { "address": { "city": "Berlin", "postalCode": "10115", "countryCode": "DE" } }`,
                 xpath: `${root}/cac:AccountingSupplierParty/cac:Party/cac:PostalAddress/cac:Country/cbc:IdentificationCode`,
-                docsUrl: LIMITS_DOCS,
+                docsUrl: rule_kit_LIMITS_DOCS,
             };
         }
         return {
@@ -75016,7 +78552,7 @@ const defaultsRules = [
             fix: "State the codes yourself and remove vatScenario: usually vatCategory \"E\" with vatRate 0, and the wording your country's scheme requires in vatExemptionReasons.E. If the seller is in fact established in Germany or France, correct seller.address.countryCode instead.",
             example: `"vatCategory": "E", "vatRate": 0`,
             xpath: `${root}/cac:AccountingSupplierParty/cac:Party/cac:PostalAddress/cac:Country/cbc:IdentificationCode`,
-            docsUrl: LIMITS_DOCS,
+            docsUrl: rule_kit_LIMITS_DOCS,
         };
     },
     // ATW-VAT-SCENARIO-FACT-MISSING: a scenario whose treatment is lawful only
@@ -75045,7 +78581,7 @@ const defaultsRules = [
                 fix: `Set ${pathOf(item)}.vatRate to the percentage that applies to it, for example 19 or 7 in Germany, or 20, 10 or 5.5 in France.`,
                 example: `"vatScenario": "domestic", "vatRate": 19`,
                 ...(xpath ? { xpath } : {}),
-                docsUrl: LIMITS_DOCS,
+                docsUrl: rule_kit_LIMITS_DOCS,
             });
         }
         for (const scenario of VAT_SCENARIOS) {
@@ -75066,7 +78602,7 @@ const defaultsRules = [
                     fix: fact.fix,
                     example: fact.example,
                     xpath: `${root}${fact.xpath}`,
-                    docsUrl: LIMITS_DOCS,
+                    docsUrl: rule_kit_LIMITS_DOCS,
                 });
             }
         }
@@ -75298,7 +78834,11 @@ const germanRules = [
     // the payment group must agree — each code requires exactly its own group,
     // and forbids the other two. The `-a` half checks presence, the `-b` half
     // checks exclusivity, and KoSIT reports them separately, so we do too.
-    (inv) => {
+    (inv, ctx) => {
+        // The XML binding checks account group presence independently of
+        // identifiers, across every instruction in the original document.
+        if (isXr3Document(inv, ctx))
+            return null;
         if (!isXRechnung(inv))
             return null;
         const payment = inv.payment;
@@ -75394,7 +78934,11 @@ const germanRules = [
         return out;
     },
     // BR-DE-30 / BR-DE-31: BG-19 is not optional in its parts.
-    (inv) => {
+    (inv, ctx) => {
+        // The XML binding checks account group presence independently of
+        // identifiers, across every instruction in the original document.
+        if (isXr3Document(inv, ctx))
+            return null;
         if (!isXRechnung(inv))
             return null;
         const debit = inv.payment?.directDebit;
@@ -76007,7 +79551,7 @@ const identifierRules = [
             fix: LEITWEG_ID_FIX,
             example: `"buyerReference": "${LEITWEG_ID_EXAMPLE}"`,
             xpath: `${xpathRoot(inv)}/cbc:BuyerReference`,
-            docsUrl: LIMITS_DOCS,
+            docsUrl: rule_kit_LIMITS_DOCS,
         };
     },
     // --- ATW-LEITWEG-ID-INVALID under scheme 0204 -----------------------------
@@ -76032,7 +79576,29 @@ const identifierRules = [
                 fix: `${LEITWEG_ID_FIX} If the value is not a Leitweg-ID at all, change ${slot.path}'s scheme identifier to the scheme it belongs to.`,
                 example: slot.example("0204", LEITWEG_ID_EXAMPLE),
                 xpath: slot.xpath,
-                docsUrl: LIMITS_DOCS,
+                docsUrl: rule_kit_LIMITS_DOCS,
+            });
+        }
+        return out;
+    },
+    // OpenPeppol eDEC Participant Identifier Schemes v9.8, FI:OVT2.
+    // The invoice can pass BIS checks but fail at the access point. Warn on
+    // endpoint format only. Registration and delivery require separate evidence.
+    (inv) => {
+        const out = [];
+        for (const slot of schemedSlots(inv)) {
+            if (slot.schemeId !== "0216" || (slot.field !== "BT-34" && slot.field !== "BT-49"))
+                continue;
+            if (/^0037[0-9]{8}[0-9A-Z]{0,5}$/.test(slot.value))
+                continue;
+            out.push({
+                rule: "ATW-OVT-INVALID",
+                field: slot.field,
+                severity: "warning",
+                message: `The ${slot.label} uses scheme 0216 but has the wrong format for a Finnish OVT address. Peppol delivery may fail even if the invoice passes validation.`,
+                fix: "Confirm the registered OVT address with the trading partner. Enter 0037 followed by the eight Business ID digits without a hyphen. Include any registered suffix of up to five uppercase letters or digits. Keep 0216 in the scheme field.",
+                xpath: slot.xpath,
+                docsUrl: rule_kit_LIMITS_DOCS,
             });
         }
         return out;
@@ -76066,7 +79632,7 @@ const identifierRules = [
             fix: "Take the IBAN from the account holder's own record, such as the bank's account confirmation, rather than retyping it, and write it in capitals. Spaces between the groups of four are allowed.",
             example: `"payment": { "meansCode": "58", "iban": "DE02120300000000202051" }`,
             xpath: `${xpathRoot(inv)}/${IBAN_XPATH}`,
-            docsUrl: LIMITS_DOCS,
+            docsUrl: rule_kit_LIMITS_DOCS,
         };
     },
     // --- ATW-BIC-INVALID: the payment service provider identifier (BT-86) -----
@@ -76092,7 +79658,7 @@ const identifierRules = [
             fix: "Write the BIC as the bank gives it: 8 or 11 capital letters and digits, without spaces. Within SEPA you may also leave payment.bic out, because the IBAN alone identifies the account.",
             example: `"payment": { "meansCode": "58", "iban": "DE02120300000000202051", "bic": "BYLADEM1001" }`,
             xpath: `${xpathRoot(inv)}/${BIC_XPATH}`,
-            docsUrl: LIMITS_DOCS,
+            docsUrl: rule_kit_LIMITS_DOCS,
         };
     },
     // --- ATW-SIREN-INVALID (scheme 0002) and ATW-SIRET-INVALID (0009) ---------
@@ -76117,7 +79683,7 @@ const identifierRules = [
                     : `Take the SIRET from the SIRENE register or from the party it identifies, rather than retyping it, and write ${slot.path} as fourteen digits without spaces.`,
                 example: slot.example(siren ? "0002" : "0009", siren ? SIREN_EXAMPLE : SIRET_EXAMPLE),
                 xpath: slot.xpath,
-                docsUrl: LIMITS_DOCS,
+                docsUrl: rule_kit_LIMITS_DOCS,
             });
         }
         return out;
@@ -76205,6 +79771,9 @@ const PEPPOL_CURRENCY_CODES = Object.freeze([
 const PEPPOL_CURRENCY_CODES_SET = new Set(PEPPOL_CURRENCY_CODES);
 
 ;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/rules-peppol.js
+
+
+
 
 
 
@@ -76879,6 +80448,17 @@ const DEFAULT_TYPE_CODE = "380";
 // The rules
 // ---------------------------------------------------------------------------
 const peppolRules = [
+    (inv, ctx) => {
+        if (!isPeppol(inv) || ctx?.document)
+            return null;
+        const findings = [];
+        const report = (rule, field, message, fix) => {
+            findings.push({ rule, field, message, fix, severity: "fatal", docsUrl: rules_peppol_page(rule) });
+        };
+        dutchSellerFields(inv, undefined, report);
+        italianSellerFields(inv, undefined, ctx?.syntax, report);
+        return findings;
+    },
     // --- PEPPOL-EN16931-R003: a reference the buyer can post against --------
     (inv) => {
         if (!isPeppol(inv))
@@ -76920,7 +80500,10 @@ const peppolRules = [
     // shape. The generator drops the element under `peppol-bis-3` as well, so the
     // emitted document is conformant either way, and this finding is what tells
     // the caller that happened.
-    (inv) => {
+    (inv, ctx) => {
+        // Original XML is checked directly against the relevant binding.
+        if (ctx?.document)
+            return null;
         if (!isPeppol(inv))
             return null;
         if (blank(inv.noteSubjectCode))
@@ -77016,12 +80599,14 @@ const peppolRules = [
                 rule: "PEPPOL-EN16931-CL008",
                 field: entry.field,
                 severity: "fatal",
-                message: PEPPOL_EAS_SCHEME_CODES_SET.has(entry.schemeId.trim())
-                    ? `The ${entry.label} (${entry.field}) uses the scheme identifier "${entry.schemeId}", with whitespace around "${entry.schemeId.trim()}". Peppol compares the scheme identifier character for character against its Participant Identifier Scheme list, so the padded value is on no list, and the address cannot be resolved. A fixed-width database column or form field is the usual source. ${PROFILE_NOTE}`
-                    : `The ${entry.label} (${entry.field}) uses the scheme identifier "${entry.schemeId}", which is not in the Peppol Participant Identifier Scheme list. This is the rule people are most surprised by, because "${entry.schemeId}" may well be a perfectly valid CEF Electronic Address Scheme code and satisfy BR-CL-25: the CEN list is the *register* of address schemes, and this one is the subset an access point will actually resolve. A code in the first and not the second gives you a document that passes every validator you can run locally and is refused at the network edge. ${PROFILE_NOTE}`,
+                message: entry.schemeId === "EM"
+                    ? `The ${entry.label.toLowerCase()} uses email (EM). The peppol-bis-3 profile needs a registered participant address to route this invoice.`
+                    : PEPPOL_EAS_SCHEME_CODES_SET.has(entry.schemeId.trim())
+                        ? `The ${entry.label.toLowerCase()} has spaces around the scheme code. The peppol-bis-3 profile requires the exact code.`
+                        : `The ${entry.label} uses scheme "${entry.schemeId}". The peppol-bis-3 profile cannot route invoices with this scheme.`,
                 fix: PEPPOL_EAS_SCHEME_CODES_SET.has(entry.schemeId.trim())
-                    ? `Remove the whitespace: set ${entry.path}.schemeId to "${entry.schemeId.trim()}".`
-                    : `Set ${entry.path}.schemeId to a code from the PEPPOL_EAS_SCHEME_CODES list this package exports — ${PEPPOL_EAS_SCHEME_CODES.slice(0, 6).join(", ")} and ${PEPPOL_EAS_SCHEME_CODES.length - 6} others. In practice the choice is made for you: it is whichever scheme your counterparty is registered under in the Peppol directory, so look them up rather than guessing.`,
+                    ? `Remove the whitespace around ${entry.path}.schemeId and use "${entry.schemeId.trim()}".`
+                    : `Confirm the registered Peppol address with the ${entry.field === "BT-34" ? "seller" : "buyer"}. Set both ${entry.path}.schemeId and ${entry.path}.value from that registration. Export and check again.`,
                 example: `"electronicAddress": { "schemeId": "0088", "value": "7300010000001" }`,
                 xpath: entry.xpath,
                 docsUrl: rules_peppol_page("PEPPOL-EN16931-CL008"),
@@ -77098,8 +80683,8 @@ const peppolRules = [
         return out;
     },
     // --- PEPPOL-EN16931-R041 / R042: percentage and base travel together ---
-    (inv) => {
-        if (!isPeppol(inv))
+    (inv, ctx) => {
+        if (!isPeppol(inv) || ctx?.document)
             return null;
         const out = [];
         for (const entry of allowanceChargeEntries(inv)) {
@@ -77135,8 +80720,8 @@ const peppolRules = [
         return out;
     },
     // --- PEPPOL-EN16931-R040: and then the arithmetic must hold ------------
-    (inv) => {
-        if (!isPeppol(inv))
+    (inv, ctx) => {
+        if (!isPeppol(inv) || ctx?.document)
             return null;
         const out = [];
         for (const entry of allowanceChargeEntries(inv)) {
@@ -77144,10 +80729,14 @@ const peppolRules = [
                 continue;
             const amount = isNumber(entry.amount) ? entry.amount : 0;
             const expected = (entry.baseAmount * entry.percentage) / 100;
-            if (withinSlack(amount, expected))
+            const percentage = Math.abs(entry.percentage) < 1e21 ? totals_formatPrice(entry.percentage) : String(entry.percentage);
+            let pair;
+            if (adjustmentMatches(totals_formatAmount(amount), totals_formatAmount(entry.baseAmount), percentage, false, value => { pair = value; }) ??
+                withinSlack(amount, expected))
                 continue;
             out.push({
                 rule: "PEPPOL-EN16931-R040",
+                ...(isNumber(entry.amount) ? compareAmounts(inv.currency, entry.terms.amount, pair) : {}),
                 field: [entry.terms.amount, entry.terms.base, entry.terms.percentage],
                 severity: "fatal",
                 message: `The ${entry.label} states an amount of ${amount.toFixed(2)} ${inv.currency}, a base amount of ${entry.baseAmount.toFixed(2)} and a percentage of ${entry.percentage}%. Peppol requires the three to agree: ${entry.baseAmount.toFixed(2)} x ${entry.percentage}% = ${round2(expected).toFixed(2)}, and the difference here is ${Math.abs(round2(amount - expected)).toFixed(2)}. The tolerance is 0.02 in the invoice currency — tight, unlike the whole-unit tolerance EN 16931 allows on the VAT rules, because this is not a rounding-strategy question but a multiplication that either was or was not performed. The usual cause is a base amount that was updated when the line changed and an amount that was not. ${PROFILE_NOTE}`,
@@ -77164,6 +80753,7 @@ const peppolRules = [
         if (!isPeppol(inv) && !isXr3Document(inv, ctx))
             return null;
         const out = [];
+        const sources = sourceLines(ctx?.document?.root);
         for (const [index, line] of linesOf(inv).entries()) {
             if (!line || !isNumber(line.grossUnitPrice))
                 continue;
@@ -77171,16 +80761,25 @@ const peppolRules = [
             const expected = line.grossUnitPrice - discount;
             if (!isNumber(line.unitPrice))
                 continue;
-            if (round2(line.unitPrice) === round2(expected))
+            // JSON can derive BT-147. A received XML document must already
+            // carry the exact discount, regardless of how it was calculated.
+            if (!ctx?.document && derivesPriceDiscount(line.grossUnitPrice, line.unitPrice, line.priceDiscount))
+                continue;
+            // BIS section 10.2.1 applies to both syntaxes, even though the
+            // Peppol 3.0.21 CII stylesheet omits R046. XRechnung checks both.
+            let pair;
+            if (priceMatches(line.unitPrice, line.grossUnitPrice, discount, sources[index], value => { pair = value; }) ??
+                (round2(line.unitPrice) === round2(expected)))
                 continue;
             out.push({
                 rule: "PEPPOL-EN16931-R046",
+                ...compareAmounts(inv.currency, "BT-146", pair, index),
                 field: ["BT-146", "BT-147", "BT-148"],
                 severity: "fatal",
-                message: `Line ${index + 1} states an item gross price (BT-148) of ${line.grossUnitPrice} and an item price discount (BT-147) of ${discount}, so the item net price (BT-146) must be ${round2(expected)} — but it is ${line.unitPrice}. Peppol requires the identity BT-146 = BT-148 − BT-147 exactly, with no tolerance at all, because these three terms are a single statement written three ways: the list price, what you took off it, and what you actually charged. Two of them disagreeing does not make the third ambiguous, it makes the line untrue. Note that BT-146 is the price the line total is computed from; BT-148 is disclosure. ${isPeppol(inv) ? PROFILE_NOTE : "XRechnung 3.0 also requires this Peppol rule."}`,
-                fix: expected > 0
-                    ? `Set lines[${index}].unitPrice to ${round2(expected)}, or adjust grossUnitPrice / priceDiscount so the three agree. If there is no discount to disclose, drop grossUnitPrice and priceDiscount and state unitPrice alone — the group is optional.`
-                    : `Correct the discount, not the net price: lines[${index}].priceDiscount (${discount}) takes away all of grossUnitPrice (${line.grossUnitPrice}), so the identity would put the item net price at ${round2(expected)} — and BR-27 refuses a negative BT-146 outright, because EN 16931 models a reduction as an allowance rather than as a negative price. Lower priceDiscount below grossUnitPrice, or raise grossUnitPrice to the real list price, and then set unitPrice to the difference. If the reduction genuinely exceeds the list price, express it as a line allowance instead: lines[${index}].allowances[] carries the amount (BT-136), an optional base amount and percentage (BT-137/BT-138) and a reason (BT-139/BT-140), and it is subtracted from the line net amount for you.`,
+                message: `Line ${index + 1} has conflicting prices under ${inv.profile}. The gross price less the item discount must equal the net price before rounding.` +
+                    (isPeppol(inv) && ctx?.document?.root.local === "CrossIndustryInvoice"
+                        ? " The Peppol 3.0.21 CII reference checker skips this price check." : ""),
+                fix: "Compare the agreed gross price, item discount and net price. Correct the source amounts and preserve their decimal places when exporting.",
                 example: `"unitPrice": 90, "grossUnitPrice": 100, "priceDiscount": 10`,
                 xpath: `/ubl:Invoice/cac:InvoiceLine[${index + 1}]/cac:Price/cbc:PriceAmount`,
                 docsUrl: rules_peppol_page("PEPPOL-EN16931-R046"),
@@ -77190,8 +80789,12 @@ const peppolRules = [
     },
     // --- PEPPOL-EN16931-R055: the two VAT totals point the same way --------
     (inv, ctx) => {
-        const xrInput = !ctx?.document && (inv.profile === "xrechnung-ubl" || inv.profile === "xrechnung-cii");
-        if (!xrInput && !isPeppol(inv) && !isXr3Document(inv, ctx))
+        // The document rule checks the actual supplied totals and currencies.
+        // Keep the computed amount check for pre-export inputs only.
+        if (ctx?.document)
+            return null;
+        const xrInput = inv.profile === "xrechnung-ubl" || inv.profile === "xrechnung-cii";
+        if (!xrInput && !isPeppol(inv))
             return null;
         if (!isNumber(inv.taxAmountInAccountingCurrency))
             return null;
@@ -77245,6 +80848,13 @@ const peppolRules = [
         const documentPeriod = inv.invoicingPeriod;
         if (!documentPeriod)
             return null;
+        // CII R110/R111 compare the YYYYMMDD strings directly, even for a
+        // non-calendar day. The parsed YYYY-MM-DD values preserve that order.
+        // UBL casts to xs:date, so only compare real dates there.
+        const cii = ctx?.document?.root.local === "CrossIndustryInvoice";
+        const comparable = (value) => cii
+            ? typeof value === "string" && /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.test(value)
+            : isIsoDate(value);
         const out = [];
         for (const [index, line] of linesOf(inv).entries()) {
             const linePeriod = line?.period;
@@ -77277,7 +80887,7 @@ const peppolRules = [
             for (const check of checks) {
                 if (blank(check.lineValue) || blank(check.documentValue))
                     continue;
-                if (!isIsoDate(check.lineValue) || !isIsoDate(check.documentValue))
+                if (!comparable(check.lineValue) || !comparable(check.documentValue))
                     continue;
                 if (!check.bad(check.lineValue, check.documentValue))
                     continue;
@@ -77369,12 +80979,30 @@ const peppolRules = [
     // `documentKindOf` is the same function `generate.ts` uses to pick the root
     // element, so the rule and the emitted XML cannot disagree about which of the
     // two type-code elements the code is going to land in.
-    (inv) => {
+    (inv, ctx) => {
         if (!isPeppol(inv))
             return null;
-        if (document_type_documentKindOf(inv.invoiceTypeCode) !== "invoice")
-            return null;
         const code = (inv.invoiceTypeCode ?? DEFAULT_TYPE_CODE).trim();
+        // CII has a single type element. BIS 3.0.21 uses the union of both lists.
+        // The published XSLT selects ram:ExchangedDocument instead of rsm, so
+        // an accepted reference file is not evidence that the code is permitted.
+        if (ctx?.document?.root.local === "CrossIndustryInvoice") {
+            if (blank(code) || PROFILE_01_INVOICE_TYPE_CODES.has(code) || PROFILE_01_CREDIT_NOTE_TYPE_CODES.has(code))
+                return null;
+            return err({
+                rule: "PEPPOL-EN16931-P0100",
+                field: "BT-3",
+                severity: "fatal",
+                message: `The Peppol billing process does not list CII type code "${code}". The 3.0.21 reference validator can skip this check because it looks for ExchangedDocument in a different XML namespace.`,
+                fix: code === "389" ? "389 means self-billing. Confirm the self-billing process with your trading partner before sending. Keep the document type if the buyer issued the invoice."
+                    : "Confirm the billing process and the type of document with your trading partner. Use 380 for an ordinary invoice or 381 for an ordinary credit note.",
+                example: '"invoiceTypeCode": "380"',
+                xpath: "/rsm:CrossIndustryInvoice/rsm:ExchangedDocument/ram:TypeCode",
+                docsUrl: rules_peppol_page("PEPPOL-EN16931-P0100"),
+            });
+        }
+        if (documentKindOf(inv.invoiceTypeCode) !== "invoice")
+            return null;
         if (blank(code))
             return null; // BR-CL-01 / BR-CO-26 report the empty value
         if (PROFILE_01_INVOICE_TYPE_CODES.has(code))
@@ -77383,18 +81011,18 @@ const peppolRules = [
             rule: "PEPPOL-EN16931-P0100",
             field: "BT-3",
             severity: "fatal",
-            message: `The invoice type code (BT-3) is "${code}", which billing process 01 does not admit. Peppol's rules are scoped by business process — the ProfileID this library emits is urn:fdc:peppol.eu:2017:poacc:billing:01:1.0, "billing", and each process declares which UNTDID 1001 codes make sense inside it. The permitted set here is 71, 80, 82, 84, 102, 218, 219, 326, 331, 380, 382, 383, 384, 386, 388, 393, 395, 553, 575, 623, 780, 817, 870, 875, 876 and 877. Note that this is a *different* narrowing from BR-CL-01, which admits a wider list, and from XRechnung's BR-DE-17, which admits a narrower one — three lists, three ids, and passing one says nothing about the others. ${PROFILE_NOTE}`,
-            fix: 'Use "380" for a commercial invoice, "384" for a corrected invoice, "386" for a prepayment invoice, "875"/"876"/"877" for the construction-industry partial invoices. A credit note is a separate document in UBL and is governed by PEPPOL-EN16931-P0101, not this rule.',
+            message: `Peppol billing process 01 does not allow invoice type "${code}" (BT-3). A code can pass BR-CL-01 and still fail this check. ${PROFILE_NOTE}`,
+            fix: 'Check who issued the invoice and why. Use 380 for a commercial invoice, 384 for a correction or 386 for a prepayment. For self-billing (389), confirm the process with your trading partner before changing the type. The CII reference checker can skip this check. For a UBL credit note, see PEPPOL-EN16931-P0101.',
             example: `"invoiceTypeCode": "380"`,
             xpath: "/ubl:Invoice/cbc:InvoiceTypeCode",
             docsUrl: rules_peppol_page("PEPPOL-EN16931-P0100"),
         });
     },
     // --- PEPPOL-EN16931-P0101: the same question, asked of a credit note ---
-    (inv) => {
-        if (!isPeppol(inv))
+    (inv, ctx) => {
+        if (!isPeppol(inv) || ctx?.document?.root.local === "CrossIndustryInvoice")
             return null;
-        if (document_type_documentKindOf(inv.invoiceTypeCode) !== "credit-note")
+        if (documentKindOf(inv.invoiceTypeCode) !== "credit-note")
             return null;
         const code = (inv.invoiceTypeCode ?? DEFAULT_TYPE_CODE).trim();
         if (blank(code))
@@ -77437,7 +81065,7 @@ const peppolRules = [
         });
     },
     // --- PEPPOL-EN16931-P0104..P0111: a VATEX code that names a category ---
-    (inv) => {
+    (inv, ctx) => {
         if (!isPeppol(inv))
             return null;
         const codes = inv.vatExemptionReasonCodes;
@@ -77461,1412 +81089,16 @@ const peppolRules = [
                     fix: `Either move the code — set vatExemptionReasonCodes.${spec.category} instead of vatExemptionReasonCodes.${category} — or pick a code that matches category ${category}. The VATEX list also carries article-level codes (VATEX-EU-132-1A and its siblings) which name a provision rather than a treatment and are not constrained to any category.`,
                     example: `"vatExemptionReasonCodes": { "${spec.category}": "${spec.code}" }`,
                     xpath: "/ubl:Invoice/cac:TaxTotal/cac:TaxSubtotal/cac:TaxCategory/cbc:TaxExemptionReasonCode",
+                    ...(ctx?.document?.root.local === "CrossIndustryInvoice" ? {
+                        message: `The VAT breakdown uses category ${category}, but ${spec.code} indicates ${spec.means} (${spec.category}). The Peppol 3.0.21 CII checker skips this comparison.`,
+                        fix: "Confirm the VAT treatment in your records. Correct the category or exemption reason in the source invoice and export again.",
+                        example: `<ram:CategoryCode>${spec.category}</ram:CategoryCode><ram:ExemptionReasonCode>${spec.code}</ram:ExemptionReasonCode>`,
+                    } : {}),
                     docsUrl: rules_peppol_page(spec.rule),
                 });
             }
         }
         return out;
-    },
-];
-
-;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/codelists/tax-point-date.js
-/**
- * GENERATED FILE — do not edit by hand.
- *
- * Source:  ConnectingEurope/eInvoicing-EN16931
- *          ubl/schematron/codelist/EN16931-UBL-codes.sch
- * Ref:     validation-1.3.16
- * Lists:   BR-CL-06 (UNTDID 2005, EN 16931 restriction)
- * Emitted: 2026-08-10 by scripts/build-codelists.mjs
- *
- * This is the same artefact the KoSIT validator evaluates, so a BR-CL finding
- * here and a BR-CL finding from KoSIT are drawn from one source of truth.
- * Regenerate with: node scripts/build-codelists.mjs
- */
-/**
- * Value added tax point date codes (BT-8), admitted by BR-CL-06.
- *
- * A restriction of UNTDID 2005 down to three codes, and the restriction is
- * the whole point: BT-8 says *which event* fixes the tax point, and only
- * three events are recognised — `3` invoice date, `35` actual delivery
- * date, `432` payment date. BT-8 is mutually exclusive with BT-7, the
- * explicit tax point date (BR-CO-03).
- *
- * 3 codes.
- */
-const VAT_POINT_DATE_CODES = Object.freeze([
-    "3", "35", "432",
-]);
-/** Membership lookup for {@link VAT_POINT_DATE_CODES}. */
-const VAT_POINT_DATE_CODES_SET = new Set(VAT_POINT_DATE_CODES);
-
-;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/codelists/object-scheme.js
-/**
- * GENERATED FILE — do not edit by hand.
- *
- * Source:  ConnectingEurope/eInvoicing-EN16931
- *          ubl/schematron/codelist/EN16931-UBL-codes.sch
- * Ref:     validation-1.3.16
- * Lists:   BR-CL-07 (UNTDID 1153, EN 16931 restriction)
- * Emitted: 2026-08-10 by scripts/build-codelists.mjs
- *
- * This is the same artefact the KoSIT validator evaluates, so a BR-CL finding
- * here and a BR-CL finding from KoSIT are drawn from one source of truth.
- * Regenerate with: node scripts/build-codelists.mjs
- */
-/**
- * Scheme identifiers for the invoiced object identifier (BT-18-1), and for
- * the line object identifier scheme (BT-128-1), admitted by BR-CL-07.
- *
- * UNTDID 1153 is a reference-qualifier list: the code says what *kind* of
- * thing the identifier names, so the receiver knows whether it is looking
- * at a contract number, a meter, a vehicle or a case file. Common values:
- * `AAJ` delivery order number, `ABT` sender's reference, `AGA` package
- * number, `ALO` receiving advice number.
- *
- * 818 codes.
- */
-const OBJECT_SCHEME_CODES = Object.freeze([
-    "AAA", "AAB", "AAC", "AAD", "AAE", "AAF", "AAG", "AAH", "AAI", "AAJ",
-    "AAK", "AAL", "AAM", "AAN", "AAO", "AAP", "AAQ", "AAR", "AAS", "AAT",
-    "AAU", "AAV", "AAW", "AAX", "AAY", "AAZ", "ABA", "ABB", "ABC", "ABD",
-    "ABE", "ABF", "ABG", "ABH", "ABI", "ABJ", "ABK", "ABL", "ABM", "ABN",
-    "ABO", "ABP", "ABQ", "ABR", "ABS", "ABT", "ABU", "ABV", "ABW", "ABX",
-    "ABY", "ABZ", "AC", "ACA", "ACB", "ACC", "ACD", "ACE", "ACF", "ACG", "ACH",
-    "ACI", "ACJ", "ACK", "ACL", "ACN", "ACO", "ACP", "ACQ", "ACR", "ACT",
-    "ACU", "ACV", "ACW", "ACX", "ACY", "ACZ", "ADA", "ADB", "ADC", "ADD",
-    "ADE", "ADF", "ADG", "ADI", "ADJ", "ADK", "ADL", "ADM", "ADN", "ADO",
-    "ADP", "ADQ", "ADT", "ADU", "ADV", "ADW", "ADX", "ADY", "ADZ", "AE", "AEA",
-    "AEB", "AEC", "AED", "AEE", "AEF", "AEG", "AEH", "AEI", "AEJ", "AEK",
-    "AEL", "AEM", "AEN", "AEO", "AEP", "AEQ", "AER", "AES", "AET", "AEU",
-    "AEV", "AEW", "AEX", "AEY", "AEZ", "AF", "AFA", "AFB", "AFC", "AFD", "AFE",
-    "AFF", "AFG", "AFH", "AFI", "AFJ", "AFK", "AFL", "AFM", "AFN", "AFO",
-    "AFP", "AFQ", "AFR", "AFS", "AFT", "AFU", "AFV", "AFW", "AFX", "AFY",
-    "AFZ", "AGA", "AGB", "AGC", "AGD", "AGE", "AGF", "AGG", "AGH", "AGI",
-    "AGJ", "AGK", "AGL", "AGM", "AGN", "AGO", "AGP", "AGQ", "AGR", "AGS",
-    "AGT", "AGU", "AGV", "AGW", "AGX", "AGY", "AGZ", "AHA", "AHB", "AHC",
-    "AHD", "AHE", "AHF", "AHG", "AHH", "AHI", "AHJ", "AHK", "AHL", "AHM",
-    "AHN", "AHO", "AHP", "AHQ", "AHR", "AHS", "AHT", "AHU", "AHV", "AHX",
-    "AHY", "AHZ", "AIA", "AIB", "AIC", "AID", "AIE", "AIF", "AIG", "AIH",
-    "AII", "AIJ", "AIK", "AIL", "AIM", "AIN", "AIO", "AIP", "AIQ", "AIR",
-    "AIS", "AIT", "AIU", "AIV", "AIW", "AIX", "AIY", "AIZ", "AJA", "AJB",
-    "AJC", "AJD", "AJE", "AJF", "AJG", "AJH", "AJI", "AJJ", "AJK", "AJL",
-    "AJM", "AJN", "AJO", "AJP", "AJQ", "AJR", "AJS", "AJT", "AJU", "AJV",
-    "AJW", "AJX", "AJY", "AJZ", "AKA", "AKB", "AKC", "AKD", "AKE", "AKF",
-    "AKG", "AKH", "AKI", "AKJ", "AKK", "AKL", "AKM", "AKN", "AKO", "AKP",
-    "AKQ", "AKR", "AKS", "AKT", "AKU", "AKV", "AKW", "AKX", "AKY", "AKZ",
-    "ALA", "ALB", "ALC", "ALD", "ALE", "ALF", "ALG", "ALH", "ALI", "ALJ",
-    "ALK", "ALL", "ALM", "ALN", "ALO", "ALP", "ALQ", "ALR", "ALS", "ALT",
-    "ALU", "ALV", "ALW", "ALX", "ALY", "ALZ", "AMA", "AMB", "AMC", "AMD",
-    "AME", "AMF", "AMG", "AMH", "AMI", "AMJ", "AMK", "AML", "AMM", "AMN",
-    "AMO", "AMP", "AMQ", "AMR", "AMS", "AMT", "AMU", "AMV", "AMW", "AMX",
-    "AMY", "AMZ", "ANA", "ANB", "ANC", "AND", "ANE", "ANF", "ANG", "ANH",
-    "ANI", "ANJ", "ANK", "ANL", "ANM", "ANN", "ANO", "ANP", "ANQ", "ANR",
-    "ANS", "ANT", "ANU", "ANV", "ANW", "ANX", "ANY", "AOA", "AOD", "AOE",
-    "AOF", "AOG", "AOH", "AOI", "AOJ", "AOK", "AOL", "AOM", "AON", "AOO",
-    "AOP", "AOQ", "AOR", "AOS", "AOT", "AOU", "AOV", "AOW", "AOX", "AOY",
-    "AOZ", "AP", "APA", "APB", "APC", "APD", "APE", "APF", "APG", "APH", "API",
-    "APJ", "APK", "APL", "APM", "APN", "APO", "APP", "APQ", "APR", "APS",
-    "APT", "APU", "APV", "APW", "APX", "APY", "APZ", "AQA", "AQB", "AQC",
-    "AQD", "AQE", "AQF", "AQG", "AQH", "AQI", "AQJ", "AQK", "AQL", "AQM",
-    "AQN", "AQO", "AQP", "AQQ", "AQR", "AQS", "AQT", "AQU", "AQV", "AQW",
-    "AQX", "AQY", "AQZ", "ARA", "ARB", "ARC", "ARD", "ARE", "ARF", "ARG",
-    "ARH", "ARI", "ARJ", "ARK", "ARL", "ARM", "ARN", "ARO", "ARP", "ARQ",
-    "ARR", "ARS", "ART", "ARU", "ARV", "ARW", "ARX", "ARY", "ARZ", "ASA",
-    "ASB", "ASC", "ASD", "ASE", "ASF", "ASG", "ASH", "ASI", "ASJ", "ASK",
-    "ASL", "ASM", "ASN", "ASO", "ASP", "ASQ", "ASR", "ASS", "AST", "ASU",
-    "ASV", "ASW", "ASX", "ASY", "ASZ", "ATA", "ATB", "ATC", "ATD", "ATE",
-    "ATF", "ATG", "ATH", "ATI", "ATJ", "ATK", "ATL", "ATM", "ATN", "ATO",
-    "ATP", "ATQ", "ATR", "ATS", "ATT", "ATU", "ATV", "ATW", "ATX", "ATY",
-    "ATZ", "AU", "AUA", "AUB", "AUC", "AUD", "AUE", "AUF", "AUG", "AUH", "AUI",
-    "AUJ", "AUK", "AUL", "AUM", "AUN", "AUO", "AUP", "AUQ", "AUR", "AUS",
-    "AUT", "AUU", "AUV", "AUW", "AUX", "AUY", "AUZ", "AV", "AVA", "AVB", "AVC",
-    "AVD", "AVE", "AVF", "AVG", "AVH", "AVI", "AVJ", "AVK", "AVL", "AVM",
-    "AVN", "AVO", "AVP", "AVQ", "AVR", "AVS", "AVT", "AVU", "AVV", "AVW",
-    "AVX", "AVY", "AVZ", "AWA", "AWB", "AWC", "AWD", "AWE", "AWF", "AWG",
-    "AWH", "AWI", "AWJ", "AWK", "AWL", "AWM", "AWN", "AWO", "AWP", "AWQ",
-    "AWR", "AWS", "AWT", "AWU", "AWV", "AWW", "AWX", "AWY", "AWZ", "AXA",
-    "AXB", "AXC", "AXD", "AXE", "AXF", "AXG", "AXH", "AXI", "AXJ", "AXK",
-    "AXL", "AXM", "AXN", "AXO", "AXP", "AXQ", "AXR", "AXS", "AXU", "BA", "BC",
-    "BD", "BE", "BH", "BM", "BN", "BO", "BR", "BT", "BTP", "BW", "CAS", "CAT",
-    "CAU", "CAV", "CAW", "CAX", "CAY", "CAZ", "CBA", "CBB", "CD", "CEC", "CED",
-    "CFE", "CFF", "CFO", "CG", "CH", "CK", "CKN", "CM", "CMR", "CN", "CNO",
-    "COF", "CP", "CR", "CRN", "CS", "CST", "CT", "CU", "CV", "CW", "CZ", "DA",
-    "DAN", "DB", "DI", "DL", "DM", "DQ", "DR", "EA", "EB", "ED", "EE", "EEP",
-    "EI", "EN", "EQ", "ER", "ERN", "ET", "EX", "FC", "FF", "FI", "FLW", "FN",
-    "FO", "FS", "FT", "FV", "FX", "GA", "GC", "GD", "GDN", "GN", "HS", "HWB",
-    "IA", "IB", "ICA", "ICE", "ICO", "II", "IL", "INB", "INN", "INO", "IP",
-    "IS", "IT", "IV", "JB", "JE", "LA", "LAN", "LAR", "LB", "LC", "LI", "LO",
-    "LRC", "LS", "MA", "MB", "MF", "MG", "MH", "MR", "MRN", "MS", "MSS", "MWB",
-    "NA", "NF", "OH", "OI", "ON", "OP", "OR", "PB", "PC", "PD", "PE", "PF",
-    "PI", "PK", "PL", "POR", "PP", "PQ", "PR", "PS", "PW", "PY", "RA", "RC",
-    "RCN", "RE", "REN", "RF", "RR", "RT", "SA", "SB", "SD", "SE", "SEA", "SF",
-    "SH", "SI", "SM", "SN", "SP", "SQ", "SRN", "SS", "STA", "SW", "SZ", "TB",
-    "TCR", "TE", "TF", "TI", "TIN", "TL", "TN", "TP", "UAR", "UC", "UCN", "UN",
-    "UO", "URI", "VA", "VC", "VGR", "VM", "VN", "VON", "VOR", "VP", "VR", "VS",
-    "VT", "VV", "WE", "WM", "WN", "WR", "WS", "WY", "XA", "XC", "XP", "ZZZ",
-]);
-/** Membership lookup for {@link OBJECT_SCHEME_CODES}. */
-const OBJECT_SCHEME_CODES_SET = new Set(OBJECT_SCHEME_CODES);
-
-;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/codelists/icd.js
-/**
- * GENERATED FILE — do not edit by hand.
- *
- * Source:  ConnectingEurope/eInvoicing-EN16931
- *          ubl/schematron/codelist/EN16931-UBL-codes.sch
- * Ref:     validation-1.3.16
- * Lists:   BR-CL-10 (ISO 6523 ICD)
- * Emitted: 2026-08-10 by scripts/build-codelists.mjs
- *
- * This is the same artefact the KoSIT validator evaluates, so a BR-CL finding
- * here and a BR-CL finding from KoSIT are drawn from one source of truth.
- * Regenerate with: node scripts/build-codelists.mjs
- */
-/**
- * ISO 6523 International Code Designator scheme identifiers.
- *
- * One list, four rules, because EN 16931 uses the same registry everywhere
- * an organisation or a thing is identified by a scheme rather than by a
- * name: BR-CL-10 (`cac:PartyIdentification/cbc:ID/@schemeID` — BT-29
- * seller, BT-46 buyer, BT-60 payee), BR-CL-11 (`cac:PartyLegalEntity/
- * cbc:CompanyID/@schemeID` — BT-30, BT-47, BT-61), BR-CL-21
- * (`cac:StandardItemIdentification` — BT-157-1) and BR-CL-26
- * (`cac:DeliveryLocation/cbc:ID` — BT-71). The schematron carries a
- * byte-identical literal in all four, and this script asserts that rather
- * than assuming it.
- *
- * Do not confuse it with the CEF EAS list (BR-CL-25, `EAS_SCHEME_CODES`),
- * which is a narrower list for *routing* addresses: `0088` is a valid ICD
- * and a valid EAS code, `0060` is a valid ICD and not an EAS code.
- *
- * 243 codes.
- */
-const ICD_SCHEME_CODES = Object.freeze([
-    "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009", "0010",
-    "0011", "0012", "0013", "0014", "0015", "0016", "0017", "0018", "0019",
-    "0020", "0021", "0022", "0023", "0024", "0025", "0026", "0027", "0028",
-    "0029", "0030", "0031", "0032", "0033", "0034", "0035", "0036", "0037",
-    "0038", "0039", "0040", "0041", "0042", "0043", "0044", "0045", "0046",
-    "0047", "0048", "0049", "0050", "0051", "0052", "0053", "0054", "0055",
-    "0056", "0057", "0058", "0059", "0060", "0061", "0062", "0063", "0064",
-    "0065", "0066", "0067", "0068", "0069", "0070", "0071", "0072", "0073",
-    "0074", "0075", "0076", "0077", "0078", "0079", "0080", "0081", "0082",
-    "0083", "0084", "0085", "0086", "0087", "0088", "0089", "0090", "0091",
-    "0093", "0094", "0095", "0096", "0097", "0098", "0099", "0100", "0101",
-    "0102", "0104", "0105", "0106", "0107", "0108", "0109", "0110", "0111",
-    "0112", "0113", "0114", "0115", "0116", "0117", "0118", "0119", "0120",
-    "0121", "0122", "0123", "0124", "0125", "0126", "0127", "0128", "0129",
-    "0130", "0131", "0132", "0133", "0134", "0135", "0136", "0137", "0138",
-    "0139", "0140", "0141", "0142", "0143", "0144", "0145", "0146", "0147",
-    "0148", "0149", "0150", "0151", "0152", "0153", "0154", "0155", "0156",
-    "0157", "0158", "0159", "0160", "0161", "0162", "0163", "0164", "0165",
-    "0166", "0167", "0168", "0169", "0170", "0171", "0172", "0173", "0174",
-    "0175", "0176", "0177", "0178", "0179", "0180", "0183", "0184", "0185",
-    "0186", "0187", "0188", "0189", "0190", "0191", "0192", "0193", "0194",
-    "0195", "0196", "0197", "0198", "0199", "0200", "0201", "0202", "0203",
-    "0204", "0205", "0206", "0207", "0208", "0209", "0210", "0211", "0212",
-    "0213", "0214", "0215", "0216", "0217", "0218", "0219", "0220", "0221",
-    "0222", "0223", "0224", "0225", "0226", "0227", "0228", "0229", "0230",
-    "0231", "0232", "0233", "0234", "0235", "0236", "0237", "0238", "0239",
-    "0240", "0241", "0242", "0243", "0244", "0245", "0246", "0247", "0248",
-]);
-/** Membership lookup for {@link ICD_SCHEME_CODES}. */
-const ICD_SCHEME_CODES_SET = new Set(ICD_SCHEME_CODES);
-
-;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/codelists/item-classification.js
-/**
- * GENERATED FILE — do not edit by hand.
- *
- * Source:  ConnectingEurope/eInvoicing-EN16931
- *          ubl/schematron/codelist/EN16931-UBL-codes.sch
- * Ref:     validation-1.3.16
- * Lists:   BR-CL-13 (UNTDID 7143)
- * Emitted: 2026-08-10 by scripts/build-codelists.mjs
- *
- * This is the same artefact the KoSIT validator evaluates, so a BR-CL finding
- * here and a BR-CL finding from KoSIT are drawn from one source of truth.
- * Regenerate with: node scripts/build-codelists.mjs
- */
-/**
- * Item classification scheme identifiers (BT-158-1), admitted by BR-CL-13.
- *
- * The code names the classification system the BT-158 value is drawn from,
- * so a receiver can tell a CPV code from a UNSPSC code from a customs
- * tariff heading. Common values: `ST` UNSPSC, `SRV` GPC, `HS` Harmonised
- * System, `TSP` CPV, `MP` product/service identification number.
- *
- * 185 codes.
- */
-const ITEM_CLASSIFICATION_SCHEME_CODES = Object.freeze([
-    "AA", "AB", "AC", "AD", "AE", "AF", "AG", "AH", "AI", "AJ", "AK", "AL",
-    "AM", "AN", "AO", "AP", "AQ", "AR", "AS", "AT", "AU", "AV", "AW", "AX",
-    "AY", "AZ", "BA", "BB", "BC", "BD", "BE", "BF", "BG", "BH", "BI", "BJ",
-    "BK", "BL", "BM", "BN", "BO", "BP", "BQ", "BR", "BS", "BT", "BU", "BV",
-    "BW", "BX", "BY", "BZ", "CC", "CG", "CL", "CR", "CV", "DR", "DW", "EC",
-    "EF", "EMD", "EN", "FS", "GB", "GN", "GMN", "GS", "HS", "IB", "IN", "IS",
-    "IT", "IZ", "MA", "MF", "MN", "MP", "NB", "ON", "PD", "PL", "PO", "PPI",
-    "PV", "QS", "RC", "RN", "RU", "RY", "SA", "SG", "SK", "SN", "SRS", "SRT",
-    "SRU", "SRV", "SRW", "SRX", "SRY", "SRZ", "SS", "SSA", "SSB", "SSC", "SSD",
-    "SSE", "SSF", "SSG", "SSH", "SSI", "SSJ", "SSK", "SSL", "SSM", "SSN",
-    "SSO", "SSP", "SSQ", "SSR", "SSS", "SST", "SSU", "SSV", "SSW", "SSX",
-    "SSY", "SSZ", "ST", "STA", "STB", "STC", "STD", "STE", "STF", "STG", "STH",
-    "STI", "STJ", "STK", "STL", "STM", "STN", "STO", "STP", "STQ", "STR",
-    "STS", "STT", "STU", "STV", "STW", "STX", "STY", "STZ", "SUA", "SUB",
-    "SUC", "SUD", "SUE", "SUF", "SUG", "SUH", "SUI", "SUJ", "SUK", "SUL",
-    "SUM", "TG", "TSN", "TSO", "TSP", "TSQ", "TSR", "TSS", "TST", "TSU", "UA",
-    "UP", "VN", "VP", "VS", "VX", "ZZZ",
-]);
-/** Membership lookup for {@link ITEM_CLASSIFICATION_SCHEME_CODES}. */
-const ITEM_CLASSIFICATION_SCHEME_CODES_SET = new Set(ITEM_CLASSIFICATION_SCHEME_CODES);
-
-;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/codelists/vatex.js
-/**
- * GENERATED FILE — do not edit by hand.
- *
- * Source:  ConnectingEurope/eInvoicing-EN16931
- *          ubl/schematron/codelist/EN16931-UBL-codes.sch
- * Ref:     validation-1.3.16
- * Lists:   BR-CL-22 (CEF VATEX)
- * Emitted: 2026-08-10 by scripts/build-codelists.mjs
- *
- * This is the same artefact the KoSIT validator evaluates, so a BR-CL finding
- * here and a BR-CL finding from KoSIT are drawn from one source of truth.
- * Regenerate with: node scripts/build-codelists.mjs
- */
-/**
- * VAT exemption reason codes (BT-121), admitted by BR-CL-22.
- *
- * Each code names the article of Directive 2006/112/EC (or a national
- * provision) the exemption rests on — `VATEX-EU-132-1I` for education,
- * `VATEX-EU-AE` for reverse charge, `VATEX-EU-IC` for an intra-community
- * supply. Supplying the code alongside the BT-120 text is what makes an
- * exemption machine-checkable rather than merely stated.
- *
- * 88 codes.
- */
-const VATEX_CODES = Object.freeze([
-    "VATEX-EU-79-C", "VATEX-EU-132", "VATEX-EU-132-1A", "VATEX-EU-132-1B",
-    "VATEX-EU-132-1C", "VATEX-EU-132-1D", "VATEX-EU-132-1E", "VATEX-EU-132-1F",
-    "VATEX-EU-132-1G", "VATEX-EU-132-1H", "VATEX-EU-132-1I", "VATEX-EU-132-1J",
-    "VATEX-EU-132-1K", "VATEX-EU-132-1L", "VATEX-EU-132-1M", "VATEX-EU-132-1N",
-    "VATEX-EU-132-1O", "VATEX-EU-132-1P", "VATEX-EU-132-1Q", "VATEX-EU-135-1",
-    "VATEX-EU-143", "VATEX-EU-143-1A", "VATEX-EU-143-1B", "VATEX-EU-143-1C",
-    "VATEX-EU-143-1D", "VATEX-EU-143-1E", "VATEX-EU-143-1F",
-    "VATEX-EU-143-1FA", "VATEX-EU-143-1G", "VATEX-EU-143-1H",
-    "VATEX-EU-143-1I", "VATEX-EU-143-1J", "VATEX-EU-143-1K", "VATEX-EU-143-1L",
-    "VATEX-EU-144", "VATEX-EU-146-1E", "VATEX-EU-159", "VATEX-EU-309",
-    "VATEX-EU-148", "VATEX-EU-148-A", "VATEX-EU-148-B", "VATEX-EU-148-C",
-    "VATEX-EU-148-D", "VATEX-EU-148-E", "VATEX-EU-148-F", "VATEX-EU-148-G",
-    "VATEX-EU-151", "VATEX-EU-151-1A", "VATEX-EU-151-1AA", "VATEX-EU-151-1B",
-    "VATEX-EU-151-1C", "VATEX-EU-151-1D", "VATEX-EU-151-1E", "VATEX-EU-G",
-    "VATEX-EU-O", "VATEX-EU-IC", "VATEX-EU-AE", "VATEX-EU-D", "VATEX-EU-F",
-    "VATEX-EU-I", "VATEX-EU-J", "VATEX-FR-FRANCHISE", "VATEX-FR-CNWVAT",
-    "VATEX-EU-153", "VATEX-FR-CGI261-1", "VATEX-FR-CGI261-2",
-    "VATEX-FR-CGI261-3", "VATEX-FR-CGI261-4", "VATEX-FR-CGI261-5",
-    "VATEX-FR-CGI261-7", "VATEX-FR-CGI261-8", "VATEX-FR-CGI261A",
-    "VATEX-FR-CGI261B", "VATEX-FR-CGI261C-1", "VATEX-FR-CGI261C-2",
-    "VATEX-FR-CGI261C-3", "VATEX-FR-CGI261D-1", "VATEX-FR-CGI261D-1BIS",
-    "VATEX-FR-CGI261D-2", "VATEX-FR-CGI261D-3", "VATEX-FR-CGI261D-4",
-    "VATEX-FR-CGI261E-1", "VATEX-FR-CGI261E-2", "VATEX-FR-CGI277A",
-    "VATEX-FR-CGI275", "VATEX-FR-298SEXDECIESA", "VATEX-FR-CGI295",
-    "VATEX-FR-AE",
-]);
-/** Membership lookup for {@link VATEX_CODES}. */
-const VATEX_CODES_SET = new Set(VATEX_CODES);
-
-;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/codelists/mime.js
-/**
- * GENERATED FILE — do not edit by hand.
- *
- * Source:  ConnectingEurope/eInvoicing-EN16931
- *          ubl/schematron/codelist/EN16931-UBL-codes.sch
- * Ref:     validation-1.3.16
- * Lists:   BR-CL-24 (MIMEMediaType, EN 16931 restriction)
- * Emitted: 2026-08-10 by scripts/build-codelists.mjs
- *
- * This is the same artefact the KoSIT validator evaluates, so a BR-CL finding
- * here and a BR-CL finding from KoSIT are drawn from one source of truth.
- * Regenerate with: node scripts/build-codelists.mjs
- */
-/**
- * Mime codes admitted by BR-CL-24 for an embedded attachment (BT-125-1).
- *
- * Six values, and the shortness is deliberate: an invoice attachment has to
- * be something a receiving system can open without executing it, years
- * later, without the sender's software. Anything outside this list —
- * `application/zip`, `application/msword`, `image/svg+xml` — is rejected
- * however legitimate the file is.
- *
- * 6 codes.
- */
-const MIME_CODES = Object.freeze([
-    "application/pdf", "image/png", "image/jpeg", "text/csv",
-    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    "application/vnd.oasis.opendocument.spreadsheet",
-]);
-/** Membership lookup for {@link MIME_CODES}. */
-const MIME_CODES_SET = new Set(MIME_CODES);
-
-;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/rules-references.js
-
-
-
-/**
- * References, parties, periods and the second currency.
- *
- * This family covers the terms that were added to `InvoiceInput` in wave B and
- * had no rules until now: the payee (BG-10) and tax representative (BG-11), the
- * preceding invoice references (BG-3), the supporting documents (BG-24), the
- * item's own identifiers and attributes (BT-157, BT-158, BG-32), the two
- * invoicing periods (BG-14 and BG-26), and the VAT accounting currency pair
- * (BT-6 / BT-111). What ties them together is that all of them are *optional
- * groups that stop being optional once you open them*: EN 16931 is content to
- * let you omit a payee, and merciless about a payee that says nothing useful.
- * A half-filled group is worse than an absent one, because the receiver has to
- * decide whether the missing half is an omission or a statement.
- *
- * Rule texts from `ubl/schematron/abstract/EN16931-model.sch` and
- * `ubl/schematron/UBL/EN16931-UBL-model.sch`; code lists from
- * `ubl/schematron/codelist/EN16931-UBL-codes.sch`.
- * ConnectingEurope/eInvoicing-EN16931 @ validation-1.3.16.
- *
- * ---
- *
- * BR-01 (an invoice shall have a specification identifier, BT-24) is
- * deliberately NOT implemented here.
- *
- * The rule is real and it is the first thing every validator checks — BT-24 is
- * what tells the receiver which CIUS the document claims to follow, and a
- * document without it is not an EN 16931 invoice at all. But there is nothing
- * in this model to check: `generateXRechnungUBL` writes BT-24 from
- * `CUSTOMIZATION_IDS[profile]` on every document it emits, and the only way a
- * caller can influence it is `GenerateOptions.customizationId`, which is a
- * generation-time override that `validateInput` never sees. A rule here would
- * either never fire or would fire on an input field that does not exist. It
- * belongs to a future document-validation entry point, which reads the XML
- * rather than the input model. See CHANGELOG, "Deferred".
- */
-/**
- * Case handling, mirroring `rules-codelists.ts`.
- *
- * Deliberately re-declared rather than imported: the two files are separate
- * rule families and a shared private helper between them would make one
- * family's message wording depend on the other's. `normalise` trims and
- * nothing else, because the schematron compares element content literally
- * after `normalize-space`.
- */
-const rules_references_normalise = (value) => value.trim();
-const rules_references_wrongCaseHint = (value, set) => set.has(value.trim().toUpperCase()) && value.trim() !== value.trim().toUpperCase()
-    ? ` The upper-case form "${value.trim().toUpperCase()}" *is* in the list — the code list is case-sensitive and the schematron compares the element content literally, so lower-case fails.`
-    : "";
-/** ISO 6523 ICD codes worth naming, so a fix is actionable without the spec. */
-const COMMON_ICD = '"0088" GLN, "0060" D-U-N-S, "0037" Finnish OVT, "0106" Dutch KvK/OIN, "0198" Danish CVR, "0204" German Leitweg-ID, "0002" French SIRENE';
-/** UNTDID 1153 codes worth naming for an object identifier scheme. */
-const COMMON_OBJECT_SCHEMES = '"CT" contract number, "ON" order number, "AAJ" delivery order number, "VN" vendor order number, "MG" meter number, "IV" invoice number';
-/** The scheme identifier the EN 16931 UBL binding admits alongside the ICD list. */
-const SEPA_SCHEME = "SEPA";
-/** Absolute XPath of the nth `cac:AdditionalDocumentReference`, 1-based. */
-const additionalDocumentReferencePath = (position) => `/ubl:Invoice/cac:AdditionalDocumentReference[${position}]`;
-/**
- * Where a BG-24 entry lands among the `cac:AdditionalDocumentReference`
- * siblings. BT-18 shares that element and is emitted first, so a document
- * carrying an invoiced object identifier shifts every supporting document down
- * by one — and an XPath that ignores this points at the wrong element.
- */
-const supportingDocumentPosition = (inv, index) => (inv.invoicedObjectIdentifier ? 1 : 0) + index + 1;
-const referenceRules = [
-    // Input only. A core document can legitimately reuse the first TaxTotal
-    // if no second total was supplied. Leave XML and Peppol to their own rules.
-    (inv, ctx) => {
-        if (ctx?.document || inv.profile === "peppol-bis-3")
-            return null;
-        const currency = inv.currency?.trim().toUpperCase();
-        if (!currency || !CURRENCY_CODES_SET.has(currency) ||
-            inv.vatAccountingCurrency?.trim().toUpperCase() !== currency)
-            return null;
-        const second = inv.taxAmountInAccountingCurrency !== undefined;
-        if (!second && inv.profile !== "xrechnung-ubl" && inv.profile !== "xrechnung-cii")
-            return null;
-        return err({
-            rule: "ATW-DUPLICATE-VAT-CURRENCY", field: "BT-6", severity: "fatal",
-            message: second
-                ? `You entered ${currency} for both the invoice and the VAT report. A second ${currency} VAT total would make this file invalid.`
-                : `You entered ${currency} twice. Only enter a VAT reporting currency if it differs from the invoice currency.`,
-            fix: "Remove vatAccountingCurrency and taxAmountInAccountingCurrency. If you report VAT in another currency, enter that currency and its VAT total instead.",
-            example: '"currency": "USD", "vatAccountingCurrency": "EUR", "taxAmountInAccountingCurrency": 20.70',
-            xpath: "/ubl:Invoice/cbc:TaxCurrencyCode",
-            docsUrl: "https://github.com/attestwire/en16931#erpnext",
-        });
-    },
-    (inv, ctx) => {
-        const code = inv.payment?.meansCode;
-        if (ctx?.document || (code !== "58" && code !== "59"))
-            return null;
-        const currency = inv.currency?.trim().toUpperCase();
-        if (!currency || currency === "EUR" || !CURRENCY_CODES_SET.has(currency))
-            return null;
-        return err({
-            rule: "ATW-SEPA-SETTLEMENT-CURRENCY", field: "BT-81", severity: "warning",
-            message: `This invoice is in ${currency}. SEPA payments use euros. Check the agreed payment currency before you send the invoice.`,
-            fix: code === "58"
-                ? "For a standard bank transfer, use payment.meansCode 30. If the buyer will pay in euros through SEPA, keep the current code."
-                : "If the buyer will pay by SEPA direct debit in euros, keep the current code. Otherwise confirm the payment method and replace the direct debit instructions.",
-            example: '"meansCode": "' + code + '"',
-            xpath: "/ubl:Invoice/cac:PaymentMeans/cbc:PaymentMeansCode",
-            docsUrl: "https://github.com/attestwire/en16931#erpnext",
-        });
-    },
-    // BR-17: The Payee name (BT-59) shall be provided in the Invoice, if the
-    // Payee (BG-10) is different from the Seller (BG-4).
-    //
-    // The UBL binding is stronger than the prose, and this is the rule where
-    // that matters: it asserts the name exists *and* that neither the name nor
-    // the identifier equals the seller's. "Different from the seller" is not a
-    // precondition you get to decide — it is part of the test.
-    (inv) => {
-        const payee = inv.payee;
-        if (!payee)
-            return null; // BG-10 is optional
-        const out = [];
-        if (blank(payee.name)) {
-            out.push({
-                rule: "BR-17",
-                field: "BT-59",
-                severity: "fatal",
-                message: "The invoice carries a payee group (BG-10), so it must carry a payee name (BT-59). BG-10 exists for exactly one purpose: to say that the money goes somewhere other than to the seller — to a factor, a parent company, an insolvency administrator. An empty name states that redirection without naming the recipient, which is the one thing the buyer's payment run cannot act on, and which a bank will not accept as a payment instruction.",
-                fix: "Set payee.name to the legal name of the party that is to receive the payment, or remove the payee object entirely if payment goes to the seller.",
-                example: `"payee": { "name": "Factoring Nord GmbH" }`,
-                xpath: "/ubl:Invoice/cac:PayeeParty/cac:PartyName/cbc:Name",
-                docsUrl: `${DOCS}/BR-17`,
-            });
-        }
-        // The generator writes the seller's trading name (BT-28) into
-        // cac:PartyName/cbc:Name when one is given, so that — not the legal name —
-        // is what the schematron compares the payee against.
-        const sellerPartyName = rules_references_normalise(inv.seller?.tradingName ?? inv.seller?.name ?? "");
-        const payeeName = rules_references_normalise(payee.name ?? "");
-        if (payeeName !== "" && sellerPartyName !== "" && payeeName === sellerPartyName) {
-            out.push({
-                rule: "BR-17",
-                field: "BT-59",
-                severity: "fatal",
-                message: `The payee name (BT-59) is "${payeeName}", which is the same name the invoice carries for the seller. BG-10 may only be used when the payee differs from the seller (BG-4), and the UBL binding tests that literally: a payee whose name equals the seller's asserts a redirection of payment to the party that is already being paid. It is not merely redundant — it makes an auditor ask which of the two statements is the mistake.`,
-                fix: "Remove the payee object when payment goes to the seller. Keep it only when the receiving party genuinely differs, and set payee.name to that party's own name — note that the comparison is against seller.tradingName when you set one, because that is what lands in cac:PartyName.",
-                example: `"payee": { "name": "Factoring Nord GmbH" }`,
-                xpath: "/ubl:Invoice/cac:PayeeParty/cac:PartyName/cbc:Name",
-                docsUrl: `${DOCS}/BR-17`,
-            });
-        }
-        const payeeId = rules_references_normalise(payee.identifier?.value ?? "");
-        const sellerId = rules_references_normalise(inv.seller?.identifier?.value ?? "");
-        if (payeeId !== "" && sellerId !== "" && payeeId === sellerId) {
-            out.push({
-                rule: "BR-17",
-                field: "BT-60",
-                severity: "fatal",
-                message: `The payee identifier (BT-60) is "${payeeId}", which is the same identifier the invoice carries for the seller (BT-29). The UBL binding of BR-17 compares both the name and the identifier, so a payee that is distinguishable only by its label still fails: two party records sharing one GLN or one organisation number are one party, whatever they are called, and downstream reconciliation will treat them as such.`,
-                fix: "Set payee.identifier.value to the receiving party's own identifier, or drop payee.identifier and rely on the name alone. If the seller really is the recipient, remove the payee object.",
-                example: `"payee": { "name": "Factoring Nord GmbH", "identifier": { "schemeId": "0088", "value": "4304171000002" } }`,
-                xpath: "/ubl:Invoice/cac:PayeeParty/cac:PartyIdentification/cbc:ID",
-                docsUrl: `${DOCS}/BR-17`,
-            });
-        }
-        return out;
-    },
-    // BR-18: The Seller tax representative name (BT-62) shall be provided in the
-    // Invoice, if the Seller has a tax representative (BG-11).
-    (inv) => {
-        if (!inv.taxRepresentative)
-            return null; // BG-11 is optional
-        if (!blank(inv.taxRepresentative.name))
-            return null;
-        return err({
-            rule: "BR-18",
-            field: "BT-62",
-            severity: "fatal",
-            message: "The invoice carries a seller tax representative group (BG-11), so it must carry the tax representative's name (BT-62). A fiscal representative is the party that answers to the tax authority for this supply in a member state where the seller is not established — the name is what makes that liability attach to somebody. An unnamed representative leaves the VAT with nobody to account for it, which is the situation the whole group exists to prevent.",
-            fix: "Set taxRepresentative.name to the legal name of the fiscal representative, or remove the taxRepresentative object if the seller is registered directly.",
-            example: `"taxRepresentative": { "name": "Fiscal Rep France SARL", "vatId": "FR12345678901" }`,
-            xpath: "/ubl:Invoice/cac:TaxRepresentativeParty/cac:PartyName/cbc:Name",
-            docsUrl: `${DOCS}/BR-18`,
-        });
-    },
-    // BR-19: The Seller tax representative postal address (BG-12) shall be
-    // provided in the Invoice, if the Seller has a tax representative (BG-11).
-    (inv) => {
-        const rep = inv.taxRepresentative;
-        if (!rep)
-            return null;
-        if (rep.address)
-            return null;
-        return err({
-            rule: "BR-19",
-            field: "BG-12",
-            severity: "fatal",
-            message: "The invoice carries a seller tax representative group (BG-11), so it must carry the representative's postal address (BG-12). The address is not contact decoration: it is the evidence of *where* the representative is established, and therefore which tax administration the representation is effective in. A representative with no address cannot be shown to be established in the member state whose VAT is being accounted for.",
-            fix: "Set taxRepresentative.address with at least city, postalCode and countryCode — the same PostalAddress shape the seller and buyer use.",
-            example: `"taxRepresentative": { "name": "Fiscal Rep France SARL", "vatId": "FR12345678901", "address": { "city": "Lyon", "postalCode": "69001", "countryCode": "FR" } }`,
-            xpath: "/ubl:Invoice/cac:TaxRepresentativeParty/cac:PostalAddress",
-            docsUrl: `${DOCS}/BR-19`,
-        });
-    },
-    // BR-20: The Seller tax representative postal address (BG-12) shall contain
-    // a Tax representative country code (BT-69).
-    (inv) => {
-        const rep = inv.taxRepresentative;
-        if (!rep?.address)
-            return null; // BR-19 reports the absent address
-        if (!blank(rep.address.countryCode))
-            return null;
-        return err({
-            rule: "BR-20",
-            field: "BT-69",
-            severity: "fatal",
-            message: "The seller tax representative's postal address (BG-12) has no country code (BT-69). Of everything in that address, the country is the only element with legal effect: it is what identifies the member state in which the representation is registered, and so which authority's rules govern the VAT this invoice reports. A street and a city without a country name a place that the receiving system cannot resolve to a tax jurisdiction.",
-            fix: "Set taxRepresentative.address.countryCode to the ISO 3166-1 alpha-2 code of the member state where the representative is established — \"FR\", \"IT\", \"ES\" and so on. It is normally the country of the VAT identifier in taxRepresentative.vatId.",
-            example: `"address": { "city": "Lyon", "postalCode": "69001", "countryCode": "FR" }`,
-            xpath: "/ubl:Invoice/cac:TaxRepresentativeParty/cac:PostalAddress/cac:Country/cbc:IdentificationCode",
-            docsUrl: `${DOCS}/BR-20`,
-        });
-    },
-    // BR-56: Each Seller tax representative party (BG-11) shall have a Seller
-    // tax representative VAT identifier (BT-63).
-    (inv) => {
-        const rep = inv.taxRepresentative;
-        if (!rep)
-            return null;
-        if (!blank(rep.vatId))
-            return null;
-        return err({
-            rule: "BR-56",
-            field: "BT-63",
-            severity: "fatal",
-            message: "The seller tax representative (BG-11) has no VAT identifier (BT-63). The representative's VAT number is the operative field of the whole group — it is the registration under which the VAT on this supply is declared and paid, and the number the buyer's own return will quote when reclaiming input tax. The name and address identify who they are; only the VAT identifier says what they are registered as, and the UBL binding looks for it specifically under a PartyTaxScheme whose scheme is VAT.",
-            fix: "Set taxRepresentative.vatId to the representative's VAT identifier including its country prefix (\"FR12345678901\"), not to the seller's own VAT number.",
-            example: `"taxRepresentative": { "name": "Fiscal Rep France SARL", "vatId": "FR12345678901" }`,
-            xpath: "/ubl:Invoice/cac:TaxRepresentativeParty/cac:PartyTaxScheme/cbc:CompanyID",
-            docsUrl: `${DOCS}/BR-56`,
-        });
-    },
-    // BR-55: Each Preceding Invoice reference (BG-3) shall contain a Preceding
-    // Invoice reference (BT-25).
-    (inv) => {
-        const out = [];
-        for (const [index, reference] of (inv.precedingInvoices ?? []).entries()) {
-            if (!reference)
-                continue;
-            if (!blank(reference.invoiceNumber))
-                continue;
-            out.push({
-                rule: "BR-55",
-                field: "BT-25",
-                severity: "fatal",
-                message: `Preceding invoice reference ${index + 1} (BG-3) carries no invoice number (BT-25)${reference.issueDate ? `, only an issue date of "${reference.issueDate}"` : ""}. BG-3 is how a corrective or partial invoice says which document it adjusts, and the number is the only part of it that identifies one. A date alone does not: a seller who issued four invoices that day has said nothing. Without BT-25 the buyer cannot net the correction against the original, and your own VAT return cannot show which period the adjustment belongs to.`,
-                fix: "Set precedingInvoices[].invoiceNumber to the BT-1 of the invoice being corrected or referenced, exactly as it was issued. Add issueDate (BT-26) alongside it when your numbering is not unique across years.",
-                example: `"precedingInvoices": [{ "invoiceNumber": "2026-000141", "issueDate": "2026-07-31" }]`,
-                xpath: `/ubl:Invoice/cac:BillingReference[${index + 1}]/cac:InvoiceDocumentReference/cbc:ID`,
-                docsUrl: `${DOCS}/BR-55`,
-            });
-        }
-        return out;
-    },
-    // BR-52: Each Additional supporting document (BG-24) shall contain a
-    // Supporting document reference (BT-122).
-    (inv) => {
-        const out = [];
-        for (const [index, doc] of (inv.supportingDocuments ?? []).entries()) {
-            if (!doc)
-                continue;
-            if (!blank(doc.reference))
-                continue;
-            const position = supportingDocumentPosition(inv, index);
-            out.push({
-                rule: "BR-52",
-                field: "BT-122",
-                severity: "fatal",
-                message: `Supporting document ${index + 1} (BG-24) has no supporting document reference (BT-122)${doc.attachment?.filename ? `, although it does carry the attachment "${doc.attachment.filename}"` : ""}. BT-122 is the identifier the attachment is filed under — a timesheet number, a delivery note number, a contract reference — and it is what lets a reviewer years later connect the file to the thing it evidences. An attachment with a filename and no reference is a document nobody can cite.`,
-                fix: "Set supportingDocuments[].reference to the identifier of the document you are attaching or pointing at. Use description (BT-123) for the human-readable label, not for the reference.",
-                example: `"supportingDocuments": [{ "reference": "TS-2026-07", "description": "Timesheet July 2026" }]`,
-                xpath: `${additionalDocumentReferencePath(position)}/cbc:ID`,
-                docsUrl: `${DOCS}/BR-52`,
-            });
-        }
-        return out;
-    },
-    // BR-51: In accordance with card payments security standards an invoice
-    // should never include a full card primary account number (BT-87).
-    //
-    // Flagged `warning` in the reference schematron, and we keep it there: an
-    // invoice carrying a full PAN is accepted by every validator and is still a
-    // reportable incident.
-    (inv) => {
-        const pan = inv.payment?.card?.primaryAccountNumber;
-        if (blank(pan))
-            return null; // BG-18 without a PAN is BR-DE-23's business
-        const trimmed = rules_references_normalise(pan);
-        if (trimmed.length <= 10)
-            return null;
-        return err({
-            rule: "BR-51",
-            field: "BT-87",
-            severity: "warning",
-            message: `The payment card primary account number (BT-87) is ${trimmed.length} characters long, and BR-51 admits at most 10. The PCI Security Standards Council permits an invoice to show the first six digits and the last four and nothing else, which is where the ten comes from. This is a warning rather than an error, so the document will be accepted — but an invoice is forwarded, archived, printed and emailed by people who never think of it as cardholder data, and a full PAN inside one puts every system it touches into PCI DSS scope. If it leaks, the disclosure obligation and the card-scheme fines are yours, not the validator's.`,
-            fix: 'Truncate before you build the payload: set payment.card.primaryAccountNumber to the first six and last four digits only, e.g. "411111" + "1111" as "4111111111", or simply the last four. Never store or transmit the full number here.',
-            example: `"card": { "primaryAccountNumber": "4111111111", "holderName": "M Mustermann" }`,
-            xpath: "/ubl:Invoice/cac:PaymentMeans/cac:CardAccount/cbc:PrimaryAccountNumberID",
-            docsUrl: `${DOCS}/BR-51`,
-        });
-    },
-    // BR-54: Each Item attribute (BG-32) shall contain an Item attribute name
-    // (BT-160) and an Item attribute value (BT-161).
-    (inv) => {
-        const out = [];
-        for (const [lineIndex, line] of linesOf(inv).entries()) {
-            for (const [attrIndex, attribute] of (line?.itemAttributes ?? []).entries()) {
-                if (!attribute)
-                    continue;
-                const nameMissing = blank(attribute.name);
-                const valueMissing = blank(attribute.value);
-                if (!nameMissing && !valueMissing)
-                    continue;
-                const missing = nameMissing && valueMissing
-                    ? "neither a name (BT-160) nor a value (BT-161)"
-                    : nameMissing
-                        ? `no name (BT-160) — only the value "${rules_references_normalise(attribute.value)}"`
-                        : `no value (BT-161) — only the name "${rules_references_normalise(attribute.name)}"`;
-                out.push({
-                    rule: "BR-54",
-                    field: ["BT-160", "BT-161"],
-                    severity: "fatal",
-                    message: `Item attribute ${attrIndex + 1} on line ${lineIndex + 1} has ${missing}. BG-32 is a name/value pair and EN 16931 requires both halves, because half a pair carries no information at all: a value with no name is a number nobody can interpret, and a name with no value is a question. These attributes are what a buyer's catalogue matching reads to confirm that the thing invoiced is the thing ordered — colour, capacity, licence term — so an unmatched half silently breaks that check rather than failing it visibly.`,
-                    fix: "Give every entry in line.itemAttributes both a name and a value, or drop the entry. Put unstructured detail in line.longDescription (BT-154) instead.",
-                    example: `"itemAttributes": [{ "name": "Farbe", "value": "anthrazit" }]`,
-                    xpath: `/ubl:Invoice/cac:InvoiceLine[${lineIndex + 1}]/cac:Item/cac:AdditionalItemProperty[${attrIndex + 1}]/cbc:Name`,
-                    docsUrl: `${DOCS}/BR-54`,
-                });
-            }
-        }
-        return out;
-    },
-    // BR-64: The Item standard identifier (BT-157) shall have a Scheme
-    // identifier.
-    (inv) => {
-        const out = [];
-        for (const [index, line] of linesOf(inv).entries()) {
-            const standard = line?.standardItemId;
-            if (!standard)
-                continue;
-            if (blank(standard.value))
-                continue; // nothing is emitted for an empty id
-            if (!blank(standard.schemeId))
-                continue;
-            out.push({
-                rule: "BR-64",
-                field: "BT-157",
-                severity: "fatal",
-                message: `Line ${index + 1} carries an item standard identifier (BT-157) of "${rules_references_normalise(standard.value)}" with no scheme identifier (BT-157-1). A standard identifier is only "standard" relative to a registry: the same digits can be a GTIN, a national article number or a manufacturer's own code, and the receiver has no way to look the item up — or to detect that it has looked up the wrong one — without being told which registry to ask. EN 16931 therefore makes the scheme mandatory whenever the identifier is present, and the UBL binding asserts the @schemeID attribute directly.`,
-                fix: `Set line.standardItemId.schemeId to the ISO 6523 ICD code of the registry — "0160" for a GTIN, "0088" for a GLN-based article number. Use line.sellerItemId (BT-155) or line.buyerItemId (BT-156) instead if the code is your own rather than a registered one.`,
-                example: `"standardItemId": { "schemeId": "0160", "value": "04012345678901" }`,
-                xpath: `/ubl:Invoice/cac:InvoiceLine[${index + 1}]/cac:Item/cac:StandardItemIdentification/cbc:ID/@schemeID`,
-                docsUrl: `${DOCS}/BR-64`,
-            });
-        }
-        return out;
-    },
-    // BR-65: The Item classification identifier (BT-158) shall have a Scheme
-    // identifier.
-    (inv) => {
-        const out = [];
-        for (const [lineIndex, line] of linesOf(inv).entries()) {
-            for (const [classIndex, classification] of (line?.itemClassifications ?? []).entries()) {
-                if (!classification)
-                    continue;
-                if (blank(classification.code))
-                    continue;
-                if (!blank(classification.schemeId))
-                    continue;
-                out.push({
-                    rule: "BR-65",
-                    field: "BT-158",
-                    severity: "fatal",
-                    message: `Classification ${classIndex + 1} on line ${lineIndex + 1} carries an item classification identifier (BT-158) of "${rules_references_normalise(classification.code)}" with no scheme identifier (BT-158-1). Classification codes are not self-describing and they collide freely across systems — a bare "43211508" is a UNSPSC commodity to one reader and a customs heading to another. The scheme is what makes the code resolvable, and it is what a buyer's spend-analysis or a customs declaration reads before the code itself.`,
-                    fix: `Set line.itemClassifications[].schemeId to the UNTDID 7143 code of the classification system — "HS" harmonised system, "MP" product/service identification number, "SRV" GS1 product classification, "ZZZ" mutually defined. Add schemeVersion (BT-158-2) when the system is versioned.`,
-                    example: `"itemClassifications": [{ "code": "43211508", "schemeId": "MP" }]`,
-                    xpath: `/ubl:Invoice/cac:InvoiceLine[${lineIndex + 1}]/cac:Item/cac:CommodityClassification[${classIndex + 1}]/cbc:ItemClassificationCode/@listID`,
-                    docsUrl: `${DOCS}/BR-65`,
-                });
-            }
-        }
-        return out;
-    },
-    // BR-CO-19: If Invoicing period (BG-14) is used, the Invoicing period start
-    // date (BT-73) or the Invoicing period end date (BT-74) shall be filled, or
-    // both.
-    //
-    // The UBL binding adds an escape the abstract rule does not have: a period
-    // carrying only a DescriptionCode (BT-8) and no dates satisfies it, because
-    // that is how the tax point date code is bound in UBL — it has nowhere else
-    // to live but cac:InvoicePeriod.
-    (inv) => {
-        const period = inv.invoicingPeriod;
-        if (!period)
-            return null; // BG-14 is optional
-        if (!blank(period.startDate) || !blank(period.endDate))
-            return null;
-        if (!blank(period.descriptionCode))
-            return null; // the BT-8-only form is legal
-        return err({
-            rule: "BR-CO-19",
-            field: "BG-14",
-            severity: "fatal",
-            message: "The invoice carries an invoicing period (BG-14) with neither a start date (BT-73), an end date (BT-74) nor a tax point date code (BT-8). An empty period asserts that the supply relates to a timeframe and then declines to say which — and the timeframe is what a periodic invoice is *for*: it is how the buyer accrues the cost to the right month and how both sides detect a gap or an overlap between consecutive invoices. Note that a period carrying only the description code is legal in the UBL binding, because BT-8 has nowhere else to live; a period carrying nothing at all is not.",
-            fix: "Set invoicingPeriod.startDate, invoicingPeriod.endDate, or both, as ISO dates. Remove the invoicingPeriod object entirely if the supply is a one-off with a delivery date (BT-72) rather than a period.",
-            example: `"invoicingPeriod": { "startDate": "2026-07-01", "endDate": "2026-07-31" }`,
-            xpath: "/ubl:Invoice/cac:InvoicePeriod",
-            docsUrl: `${DOCS}/BR-CO-19`,
-        });
-    },
-    // BR-29: If both Invoicing period start date (BT-73) and Invoicing period
-    // end date (BT-74) are given, the end date shall be later or equal to the
-    // start date.
-    //
-    // The schematron casts both with xs:date before comparing, so a value that
-    // is not a well-formed calendar date is a validity failure in its own right
-    // — the XPath raises rather than returning false, which is reported against
-    // this same rule id.
-    (inv, ctx) => {
-        const period = inv.invoicingPeriod;
-        if (!period)
-            return null;
-        const out = [];
-        const checkFormat = (value, field, label, setter, element) => {
-            if (blank(value))
-                return false;
-            if (isIsoDate(value))
-                return true;
-            out.push({
-                ...dateFeedback(`invoicingPeriod.${element === "StartDate" ? "startDate" : "endDate"}`, value, ctx?.document),
-                rule: "BR-29",
-                field,
-                severity: "fatal",
-                message: `The invoicing period ${label} (${field}) is "${rules_references_normalise(value)}", which is not a calendar date. UBL types cbc:${element} as xs:date, so the only accepted form is YYYY-MM-DD — "31.07.2026", "07/31/2026" and "2026-07-32" are all rejected, the first two because they are the wrong syntax and the last because it names a day that does not exist. BR-29 compares the two dates by casting them with xs:date, and a cast that fails takes the whole comparison down with it rather than returning a clean false.`,
-                fix: `Set ${setter} to an ISO 8601 calendar date, zero-padded, with no time part and no timezone — "2026-07-31".`,
-                example: `"invoicingPeriod": { "startDate": "2026-07-01", "endDate": "2026-07-31" }`,
-                xpath: `/ubl:Invoice/cac:InvoicePeriod/cbc:${element}`,
-                docsUrl: `${DOCS}/BR-29`,
-            });
-            return false;
-        };
-        const startOk = checkFormat(period.startDate, "BT-73", "start date", "invoicingPeriod.startDate", "StartDate");
-        const endOk = checkFormat(period.endDate, "BT-74", "end date", "invoicingPeriod.endDate", "EndDate");
-        if (startOk && endOk && rules_references_normalise(period.endDate) < rules_references_normalise(period.startDate)) {
-            out.push({
-                rule: "BR-29",
-                field: ["BT-73", "BT-74"],
-                severity: "fatal",
-                message: `The invoicing period runs from "${rules_references_normalise(period.startDate)}" (BT-73) to "${rules_references_normalise(period.endDate)}" (BT-74), which ends before it starts. EN 16931 requires the end date to be later than or equal to the start date; equal is allowed, because a single-day period is a real thing. An inverted period is almost always two fields transposed, and it is worth catching here rather than downstream: a consumer that computes a duration from it gets a negative number and either books the accrual to the wrong period or divides by it.`,
-                fix: "Swap invoicingPeriod.startDate and invoicingPeriod.endDate, or correct whichever of the two is wrong. Use the same date in both fields for a period of one day.",
-                example: `"invoicingPeriod": { "startDate": "2026-07-01", "endDate": "2026-07-31" }`,
-                xpath: "/ubl:Invoice/cac:InvoicePeriod/cbc:EndDate",
-                docsUrl: `${DOCS}/BR-29`,
-            });
-        }
-        return out;
-    },
-    // BR-CO-20: If Invoice line period (BG-26) is used, the Invoice line period
-    // start date (BT-134) or the Invoice line period end date (BT-135) shall be
-    // filled, or both.
-    //
-    // No description-code escape here: BT-8 is a document level term, so a line
-    // period has nothing to carry but its dates.
-    (inv) => {
-        const out = [];
-        for (const [index, line] of linesOf(inv).entries()) {
-            const period = line?.period;
-            if (!period)
-                continue;
-            if (!blank(period.startDate) || !blank(period.endDate))
-                continue;
-            out.push({
-                rule: "BR-CO-20",
-                field: "BG-26",
-                severity: "fatal",
-                message: `Line ${index + 1} carries an invoice line period (BG-26) with neither a start date (BT-134) nor an end date (BT-135). Unlike the document level period (BG-14), a line period has no legal empty form: BT-8, the tax point date code that lets BG-14 exist without dates, is a document term and has no line equivalent, so a line period with no dates conveys nothing whatsoever. A line period exists to say that this line covers a different timeframe from the rest of the invoice — omit the group and the line simply inherits BG-14, which is usually what you want.`,
-                fix: "Set line.period.startDate, line.period.endDate, or both, or remove line.period so the line falls back to the document level invoicing period. Note that line.period.descriptionCode is ignored at line level.",
-                example: `"period": { "startDate": "2026-07-01", "endDate": "2026-07-15" }`,
-                xpath: `/ubl:Invoice/cac:InvoiceLine[${index + 1}]/cac:InvoicePeriod`,
-                docsUrl: `${DOCS}/BR-CO-20`,
-            });
-        }
-        return out;
-    },
-    // BR-30: If both Invoice line period start date (BT-134) and Invoice line
-    // period end date (BT-135) are given, the end date shall be later or equal
-    // to the start date. Same xs:date cast, same consequence for a malformed
-    // value, reported under this rule id.
-    (inv, ctx) => {
-        const out = [];
-        for (const [index, line] of linesOf(inv).entries()) {
-            const period = line?.period;
-            if (!period)
-                continue;
-            const checkFormat = (value, field, label, setter, element) => {
-                if (blank(value))
-                    return false;
-                if (isIsoDate(value))
-                    return true;
-                out.push({
-                    ...dateFeedback(`lines[${index}].period.${element === "StartDate" ? "startDate" : "endDate"}`, value, ctx?.document),
-                    rule: "BR-30",
-                    field,
-                    severity: "fatal",
-                    message: `Line ${index + 1} has an invoice line period ${label} (${field}) of "${rules_references_normalise(value)}", which is not a calendar date. UBL types cbc:${element} as xs:date and accepts nothing but YYYY-MM-DD — a local format such as "31.07.2026", a timestamp, or a syntactically fine date naming a day that does not exist are all rejected. BR-30 casts both endpoints with xs:date before comparing them, so a malformed value fails the rule before the ordering is ever evaluated.`,
-                    fix: `Set ${setter} to an ISO 8601 calendar date, zero-padded, with no time part and no timezone — "2026-07-31".`,
-                    example: `"period": { "startDate": "2026-07-01", "endDate": "2026-07-15" }`,
-                    xpath: `/ubl:Invoice/cac:InvoiceLine[${index + 1}]/cac:InvoicePeriod/cbc:${element}`,
-                    docsUrl: `${DOCS}/BR-30`,
-                });
-                return false;
-            };
-            const startOk = checkFormat(period.startDate, "BT-134", "start date", "line.period.startDate", "StartDate");
-            const endOk = checkFormat(period.endDate, "BT-135", "end date", "line.period.endDate", "EndDate");
-            if (startOk && endOk && rules_references_normalise(period.endDate) < rules_references_normalise(period.startDate)) {
-                out.push({
-                    rule: "BR-30",
-                    field: ["BT-134", "BT-135"],
-                    severity: "fatal",
-                    message: `Line ${index + 1} has an invoice line period running from "${rules_references_normalise(period.startDate)}" (BT-134) to "${rules_references_normalise(period.endDate)}" (BT-135), which ends before it starts. The end must be later than or equal to the start; a single-day period with both dates equal is fine. Line periods are the field most often built by slicing a billing run programmatically, which is exactly the code path where an off-by-one on the boundary produces an inverted period rather than an obviously wrong one.`,
-                    fix: "Swap line.period.startDate and line.period.endDate, or correct whichever is wrong. Check the loop that generates the slice if several lines are affected.",
-                    example: `"period": { "startDate": "2026-07-01", "endDate": "2026-07-15" }`,
-                    xpath: `/ubl:Invoice/cac:InvoiceLine[${index + 1}]/cac:InvoicePeriod/cbc:EndDate`,
-                    docsUrl: `${DOCS}/BR-30`,
-                });
-            }
-        }
-        return out;
-    },
-    // BR-CO-03: Value added tax point date (BT-7) and Value added tax point date
-    // code (BT-8) are mutually exclusive.
-    (inv) => {
-        const hasDate = !blank(inv.taxPointDate);
-        const hasCode = !blank(inv.invoicingPeriod?.descriptionCode);
-        if (!hasDate || !hasCode)
-            return null;
-        return err({
-            rule: "BR-CO-03",
-            field: ["BT-7", "BT-8"],
-            severity: "fatal",
-            message: `The invoice states the VAT point both as an explicit date (BT-7 = "${rules_references_normalise(inv.taxPointDate)}") and as a code (BT-8 = "${rules_references_normalise(inv.invoicingPeriod.descriptionCode)}"), and EN 16931 allows only one of the two. The tax point decides which VAT period the supply falls into and which rate applies if a rate changed — so two statements of it are two potentially different answers to a question that has one. The code form delegates the answer to a rule ("the invoice date", "the actual delivery date"); the date form states it outright. Pick the one your tax treatment actually rests on.`,
-            fix: "Remove taxPointDate, or remove invoicingPeriod.descriptionCode — not both fields, one of them. Use the code when the tax point is derived by a standing rule, and the explicit date when it is not.",
-            example: `"taxPointDate": "2026-07-31"`,
-            xpath: "/ubl:Invoice/cbc:TaxPointDate",
-            docsUrl: `${DOCS}/BR-CO-03`,
-        });
-    },
-    // BR-53: If the VAT accounting currency code (BT-6) is present, then the
-    // Invoice total VAT amount in accounting currency (BT-111) shall be
-    // provided.
-    //
-    // The reverse — BT-111 with no BT-6 — is not a separate rule in the
-    // schematron, because in UBL it cannot be expressed: BR-53's test looks for a
-    // TaxTotal whose @currencyID equals the TaxCurrencyCode, and with no
-    // TaxCurrencyCode there is nothing to match against. We report it here
-    // anyway, under BR-53, because the input is meaningless and this build's
-    // generator would silently drop the amount.
-    //
-    // ⚠ BT-6 EQUAL TO BT-5 SATISFIES IT, and it did not until 0.7.3. The
-    // schematron looks for a VAT total carrying the accounting currency —
-    // `every $taxcurrency in cbc:TaxCurrencyCode satisfies exists(//cac:TaxTotal/
-    // cbc:TaxAmount[@currencyID=$taxcurrency])` — and when the two currencies are
-    // the same, BT-110 is that amount. The document then states one VAT total and
-    // needs no second one. Our reader resolves the BT-110/BT-111 ambiguity by
-    // position (the first TaxTotal is always BT-110, which is what stops a
-    // corrupt BT-110 from being read as BT-111 and silently skipping BR-CO-14),
-    // so `taxAmountInAccountingCurrency` stays undefined on such a document and
-    // BR-53 demanded a figure that was already there. Found on
-    // cen-ubl-examples/examples/sample-discount-price.xml, which declares
-    // BT-5 = BT-6 = EUR; the CEN schematron accepts it and we rejected it.
-    //
-    // Peppol forbids the equal-currency case outright (PEPPOL-EN16931-R005), so
-    // nothing here loosens a Peppol document.
-    (inv) => {
-        const currency = inv.vatAccountingCurrency;
-        const amount = inv.taxAmountInAccountingCurrency;
-        const sameCurrency = !blank(currency) &&
-            rules_references_normalise(currency).toUpperCase() === rules_references_normalise(inv.currency ?? "").toUpperCase();
-        if (!blank(currency) && amount === undefined && !sameCurrency) {
-            return err({
-                rule: "BR-53",
-                field: "BT-111",
-                severity: "fatal",
-                message: `The invoice declares a VAT accounting currency (BT-6 = "${rules_references_normalise(currency)}"), so it must also state the invoice total VAT amount in that currency (BT-111). BT-6 exists for the case where VAT is invoiced in one currency and must be *accounted for* in another — a euro invoice from a seller who reports VAT in Polish złoty, say. Declaring the currency and omitting the amount tells the tax authority which currency the figure will be in without giving them the figure. This library cannot derive it: it depends on the exchange rate the authority prescribes for the tax point, which is not on the invoice.`,
-                fix: "Set taxAmountInAccountingCurrency to the total VAT converted at the rate your tax authority prescribes for the tax point, rounded to 2 decimals. Remove vatAccountingCurrency if VAT is accounted for in the invoice currency.",
-                example: `"vatAccountingCurrency": "PLN", "taxAmountInAccountingCurrency": 1218.45`,
-                xpath: "/ubl:Invoice/cac:TaxTotal[2]/cbc:TaxAmount",
-                docsUrl: `${DOCS}/BR-53`,
-            });
-        }
-        if (blank(currency) && amount !== undefined) {
-            return err({
-                rule: "BR-53",
-                field: "BT-6",
-                severity: "fatal",
-                message: `The invoice states a VAT amount in the accounting currency (BT-111 = ${amount}) but no VAT accounting currency code (BT-6), which leaves an amount denominated in nothing. This half of the pair is not a separate rule in the reference schematron — its BR-53 test looks for a TaxTotal whose currencyID equals BT-6, and with no BT-6 there is nothing to look for, so the omission passes silently — but it is reported here under BR-53 because the two terms are one statement. This build's generator emits the second TaxTotal only when both are present, so the amount you supplied would simply vanish from the document.`,
-                fix: "Set vatAccountingCurrency to the ISO 4217 code the VAT is accounted for in, or remove taxAmountInAccountingCurrency. Do not reuse the invoice currency here — BT-6 is only meaningful when it differs from BT-5.",
-                example: `"vatAccountingCurrency": "PLN", "taxAmountInAccountingCurrency": 1218.45`,
-                xpath: "/ubl:Invoice/cbc:TaxCurrencyCode",
-                docsUrl: `${DOCS}/BR-53`,
-            });
-        }
-        return null;
-    },
-    // BR-CL-05: Tax currency code MUST be coded using ISO code list 4217
-    // alpha-3.
-    (inv) => {
-        if (blank(inv.vatAccountingCurrency))
-            return null; // optional term
-        const code = rules_references_normalise(inv.vatAccountingCurrency);
-        if (CURRENCY_CODES_SET.has(code))
-            return null;
-        return err({
-            rule: "BR-CL-05",
-            field: "BT-6",
-            severity: "fatal",
-            message: `The VAT accounting currency code (BT-6) must be an ISO 4217 alphabetic code, but "${code}" is not one.${rules_references_wrongCaseHint(inv.vatAccountingCurrency, CURRENCY_CODES_SET)} It is the same list BT-5 is drawn from and it is checked just as strictly — three letters is a shape, not a membership. This code is also load-bearing beyond its own field: the generator writes it into the @currencyID of the second cac:TaxTotal, and BR-53 and BR-DEC-15 both find BT-111 by matching that attribute against this value, so a code that fails here takes those two rules down with it.`,
-            fix: `Set vatAccountingCurrency to the ISO 4217 alpha-3 code in upper case — "PLN", "SEK", "DKK", "CZK", "HUF", "RON". Use the code, never the symbol or the name, and only set the field at all when VAT is accounted for in a currency other than the invoice currency.`,
-            example: `"vatAccountingCurrency": "PLN", "taxAmountInAccountingCurrency": 1218.45`,
-            xpath: "/ubl:Invoice/cbc:TaxCurrencyCode",
-            docsUrl: `${DOCS}/BR-CL-05`,
-        });
-    },
-    // BR-DEC-15: The allowed maximum number of decimals for the Invoice total
-    // VAT amount in accounting currency (BT-111) is 2.
-    (inv) => {
-        const amount = inv.taxAmountInAccountingCurrency;
-        if (typeof amount !== "number" || !Number.isFinite(amount))
-            return null;
-        const places = decimalPlaces(amount);
-        if (places <= 2)
-            return null;
-        return err({
-            rule: "BR-DEC-15",
-            field: "BT-111",
-            severity: "fatal",
-            message: `The invoice total VAT amount in accounting currency (BT-111) is ${amount}, which carries ${places} decimals; EN 16931 allows at most 2. The limit applies to the value as serialised, and it is not cosmetic — it is what makes the figure a *statement of tax due* rather than an intermediate result. Converted amounts are where this goes wrong most often: multiplying by an exchange rate produces as many decimals as the rate has, and the rounding has to happen before the amount reaches the document, not after.`,
-            fix: "Round taxAmountInAccountingCurrency to 2 decimals yourself, using the rounding rule your tax authority prescribes for the conversion — which rounding is correct is a tax question rather than an arithmetic one, and only you know the answer. The generator will not let an over-precise value reach the XML (it writes every amount through formatAmount, which rounds half-up to 2 decimals), but that means it would silently substitute its own answer for yours, so fix the figure at source rather than relying on it.",
-            example: `"vatAccountingCurrency": "PLN", "taxAmountInAccountingCurrency": 1218.45`,
-            xpath: "/ubl:Invoice/cac:TaxTotal[2]/cbc:TaxAmount",
-            docsUrl: `${DOCS}/BR-DEC-15`,
-        });
-    },
-    // BR-DEC-16: The allowed maximum number of decimals for the Paid amount
-    // (BT-113) is 2.
-    (inv) => {
-        const amount = inv.paidAmount;
-        if (typeof amount !== "number" || !Number.isFinite(amount))
-            return null;
-        const places = decimalPlaces(amount);
-        if (places <= 2)
-            return null;
-        return err({
-            rule: "BR-DEC-16",
-            field: "BT-113",
-            severity: "fatal",
-            message: `The paid amount (BT-113) is ${amount}, which carries ${places} decimals; EN 16931 allows at most 2. BT-113 is money that has already moved — a deposit, a prepayment, a part-settlement — so it is by definition a figure some bank has already booked to the cent, and a value with more precision than that describes a payment nobody made. It also feeds BT-115 directly (BR-CO-16 derives the amount due from it), so the extra digits propagate into the one number the buyer actually pays.`,
-            fix: "Round paidAmount to 2 decimals, taking the value from the payment record rather than recomputing it from a percentage of the invoice total.",
-            example: `"paidAmount": 500.00`,
-            xpath: "/ubl:Invoice/cac:LegalMonetaryTotal/cbc:PrepaidAmount",
-            docsUrl: `${DOCS}/BR-DEC-16`,
-        });
-    },
-    // BR-DEC-17: The allowed maximum number of decimals for the Rounding amount
-    // (BT-114) is 2.
-    (inv) => {
-        const amount = inv.roundingAmount;
-        if (typeof amount !== "number" || !Number.isFinite(amount))
-            return null;
-        const places = decimalPlaces(amount);
-        if (places <= 2)
-            return null;
-        return err({
-            rule: "BR-DEC-17",
-            field: "BT-114",
-            severity: "fatal",
-            message: `The rounding amount (BT-114) is ${amount}, which carries ${places} decimals; EN 16931 allows at most 2. BT-114 is the small correction added to make the payable amount a convenient figure — a few cents up or down, or the five-cent rounding some cash regimes require — so a rounding amount that is itself unrounded is a contradiction in terms, and one that leaves BT-115 no rounder than it started. The value may be negative; only the precision is constrained.`,
-            fix: "Round roundingAmount to 2 decimals. Derive it as the difference between the rounded payable figure and BT-112 minus BT-113, rather than carrying an unrounded remainder into the field.",
-            example: `"roundingAmount": -0.03`,
-            xpath: "/ubl:Invoice/cac:LegalMonetaryTotal/cbc:PayableRoundingAmount",
-            docsUrl: `${DOCS}/BR-DEC-17`,
-        });
-    },
-    // BR-CL-06: Value added tax point date code MUST be coded using a
-    // restriction of UNTDID 2005.
-    (inv) => {
-        const code = inv.invoicingPeriod?.descriptionCode;
-        if (blank(code))
-            return null;
-        if (VAT_POINT_DATE_CODES_SET.has(rules_references_normalise(code)))
-            return null;
-        return err({
-            rule: "BR-CL-06",
-            field: "BT-8",
-            severity: "fatal",
-            message: `The VAT point date code (BT-8) is "${rules_references_normalise(code)}", which is not one of the ${VAT_POINT_DATE_CODES.length} codes EN 16931 admits. UNTDID 2005 is a large list of date qualifiers and the standard restricts it to exactly three: "3" the invoice date, "35" the actual delivery date, and "432" paid to date. The code is not a label for the period — it says which event determines the tax point, and therefore which VAT period and which rate the supply falls under. Anything outside the three leaves that undetermined.`,
-            fix: `Set invoicingPeriod.descriptionCode to "3" (tax point is the invoice issue date), "35" (the actual delivery date) or "432" (paid to date). If you know the tax point as a date rather than as a rule, use taxPointDate (BT-7) instead — but not both, which BR-CO-03 forbids.`,
-            example: `"invoicingPeriod": { "descriptionCode": "35" }`,
-            xpath: "/ubl:Invoice/cac:InvoicePeriod/cbc:DescriptionCode",
-            docsUrl: `${DOCS}/BR-CL-06`,
-        });
-    },
-    // BR-CL-07: Object identifier identification scheme identifier MUST be coded
-    // using a restriction of UNTDID 1153. Bound to both the document level BT-18
-    // and the line level BT-128.
-    (inv) => {
-        const out = [];
-        const check = (schemeId, field, subTerm, where, setter, xpath) => {
-            if (blank(schemeId))
-                return; // BR-CL-07 only binds cbc:ID[@schemeID]
-            const code = rules_references_normalise(schemeId);
-            if (OBJECT_SCHEME_CODES_SET.has(code))
-                return;
-            out.push({
-                rule: "BR-CL-07",
-                field,
-                severity: "fatal",
-                message: `The scheme identifier on the ${where} object identifier (${subTerm}) is "${code}", which is not in the UNTDID 1153 restriction EN 16931 applies — ${OBJECT_SCHEME_CODES.length} codes, so a plausible-looking abbreviation is very unlikely to be one of them by accident. The object identifier says what the invoice is *about* when that is not a purchase order: a contract, a meter, a vehicle, a case file. Without a scheme the receiver has a string; with the wrong scheme it has a string it will confidently misinterpret.${rules_references_wrongCaseHint(schemeId, OBJECT_SCHEME_CODES_SET)}`,
-                fix: `Set ${setter} to a UNTDID 1153 reference qualifier: ${COMMON_OBJECT_SCHEMES}. Omit the scheme entirely rather than inventing one — the identifier is then emitted without @schemeID, which this rule does not bind.`,
-                example: field === "BT-18"
-                    ? `"invoicedObjectIdentifier": { "schemeId": "MG", "value": "1234567890" }`
-                    : `"lines": [{ "objectIdentifier": { "schemeId": "MG", "value": "1234567890" } }]`,
-                xpath,
-                docsUrl: `${DOCS}/BR-CL-07`,
-            });
-        };
-        check(inv.invoicedObjectIdentifier?.schemeId, "BT-18", "BT-18-1", "invoiced", "invoicedObjectIdentifier.schemeId", "/ubl:Invoice/cac:AdditionalDocumentReference/cbc:ID/@schemeID");
-        for (const [index, line] of linesOf(inv).entries()) {
-            check(line?.objectIdentifier?.schemeId, "BT-128", "BT-128-1", `line ${index + 1}`, "line.objectIdentifier.schemeId", `/ubl:Invoice/cac:InvoiceLine[${index + 1}]/cac:DocumentReference/cbc:ID/@schemeID`);
-        }
-        return out;
-    },
-    // BR-CL-08: Invoiced note subject code shall be coded using UNCL4451.
-    (inv) => {
-        const code = inv.noteSubjectCode;
-        if (blank(code))
-            return null;
-        const value = rules_references_normalise(code);
-        if (NOTE_SUBJECT_CODES_SET.has(value))
-            return null;
-        const lengthNote = value.length === 3
-            ? ""
-            : ` Worse, it is ${value.length} characters rather than three: the schematron only applies its test when the code embedded in the note is exactly three characters long, so a code of this length is silently ignored by KoSIT and passes validation while still being wrong. A downstream reader that parses the prefix will take "${value}" as the subject qualifier and find nothing behind it.`;
-        const emissionNote = inv.note === undefined
-            ? " Note also that this build only emits the code when a note (BT-22) is present — with no note there is nothing for it to prefix, and the code is dropped entirely."
-            : "";
-        return err({
-            rule: "BR-CL-08",
-            field: "BT-21",
-            severity: "fatal",
-            message: `The invoice note subject code (BT-21) is "${value}", which is not in UNCL 4451 (${NOTE_SUBJECT_CODES.length} codes).${lengthNote} UBL has no element for BT-21 at all: EN 16931's binding prefixes the code onto the note itself, so this library writes cbc:Note as "#${value}#" followed by your note text, and the validator parses it back out of that string.${emissionNote}${rules_references_wrongCaseHint(code, NOTE_SUBJECT_CODES_SET)}`,
-            fix: `Set noteSubjectCode to a three-letter UNCL 4451 qualifier — "AAI" general information, "REG" regulatory information, "ABL" governing law, "TXD" tax declaration, "PMT" payment information, "ACB" additional information. Leave it unset if the note needs no subject; a plain note is perfectly valid.`,
-            example: `"note": "Leistungszeitraum Juli 2026", "noteSubjectCode": "AAI"`,
-            xpath: "/ubl:Invoice/cbc:Note",
-            docsUrl: `${DOCS}/BR-CL-08`,
-        });
-    },
-    // BR-CL-10: Any identifier identification scheme identifier MUST be coded
-    // using one of the ISO 6523 ICD list. Bound to cac:PartyIdentification/
-    // cbc:ID[@schemeID] — seller (BT-29-1), buyer (BT-46-1), payee (BT-60-1).
-    //
-    // The UBL binding also admits "SEPA", but only under the supplier or the
-    // payee: that is where the SEPA creditor identifier (BT-90) lives.
-    (inv, ctx) => {
-        const checks = [
-            {
-                value: inv.seller?.identifier?.schemeId,
-                field: "BT-29",
-                subTerm: "BT-29-1",
-                what: "seller identifier",
-                setter: "seller.identifier.schemeId",
-                xpath: "/ubl:Invoice/cac:AccountingSupplierParty/cac:Party/cac:PartyIdentification/cbc:ID/@schemeID",
-                allowSepa: true,
-            },
-            {
-                value: inv.buyer?.identifier?.schemeId,
-                field: "BT-46",
-                subTerm: "BT-46-1",
-                what: "buyer identifier",
-                setter: "buyer.identifier.schemeId",
-                xpath: "/ubl:Invoice/cac:AccountingCustomerParty/cac:Party/cac:PartyIdentification/cbc:ID/@schemeID",
-            },
-            {
-                value: inv.payee?.identifier?.schemeId,
-                field: "BT-60",
-                subTerm: "BT-60-1",
-                what: "payee identifier",
-                setter: "payee.identifier.schemeId",
-                xpath: "/ubl:Invoice/cac:PayeeParty/cac:PartyIdentification/cbc:ID/@schemeID",
-                allowSepa: true,
-            },
-        ];
-        const out = [];
-        for (const check of checks) {
-            if (blank(check.value))
-                continue;
-            const code = rules_references_normalise(check.value);
-            if (ICD_SCHEME_CODES_SET.has(code) || admitsDiga(inv, ctx, code))
-                continue;
-            if (check.allowSepa && code === SEPA_SCHEME)
-                continue;
-            const sepaNote = code.toUpperCase() === SEPA_SCHEME
-                ? ` "SEPA" is admitted by the UBL binding, but only on the seller and the payee, where it carries the SEPA creditor identifier (BT-90) — and in this model that identifier belongs in payment.directDebit.creditorIdentifier, which the generator emits as its own PartyIdentification.`
-                : "";
-            out.push({
-                rule: "BR-CL-10",
-                field: check.field,
-                severity: "fatal",
-                message: `The scheme identifier on the ${check.what} (${check.subTerm}) is "${code}", which is not in the ISO 6523 ICD list (${ICD_SCHEME_CODES.length} codes).${sepaNote}${rules_references_wrongCaseHint(check.value, ICD_SCHEME_CODES_SET)} A party identifier without a resolvable scheme is a number in a namespace nobody can name: the receiver cannot tell a GLN from a national organisation number from an internal customer code, and automatic party matching either fails or matches the wrong record.`,
-                fix: `Set ${check.setter} to an ISO 6523 ICD code: ${COMMON_ICD}. The ICD list is broader than the EAS list used for electronic addresses (BR-CL-25), so a valid endpoint scheme is not automatically valid here and vice versa.`,
-                example: `"identifier": { "schemeId": "0088", "value": "4304171000002" }`,
-                xpath: check.xpath,
-                docsUrl: `${DOCS}/BR-CL-10`,
-            });
-        }
-        return out;
-    },
-    // BR-CL-11: Any registration identifier identification scheme identifier
-    // MUST be coded using one of the ISO 6523 ICD list. Bound to
-    // cac:PartyLegalEntity/cbc:CompanyID[@schemeID] — seller (BT-30-1), buyer
-    // (BT-47-1), payee (BT-61-1). No "SEPA" escape on this element.
-    (inv, ctx) => {
-        const checks = [
-            {
-                value: inv.seller?.legalRegistrationSchemeId,
-                field: "BT-30",
-                subTerm: "BT-30-1",
-                what: "seller legal registration identifier",
-                setter: "seller.legalRegistrationSchemeId",
-                xpath: "/ubl:Invoice/cac:AccountingSupplierParty/cac:Party/cac:PartyLegalEntity/cbc:CompanyID/@schemeID",
-            },
-            {
-                value: inv.buyer?.legalRegistrationSchemeId,
-                field: "BT-47",
-                subTerm: "BT-47-1",
-                what: "buyer legal registration identifier",
-                setter: "buyer.legalRegistrationSchemeId",
-                xpath: "/ubl:Invoice/cac:AccountingCustomerParty/cac:Party/cac:PartyLegalEntity/cbc:CompanyID/@schemeID",
-            },
-            {
-                value: inv.payee?.legalRegistrationId?.schemeId,
-                field: "BT-61",
-                subTerm: "BT-61-1",
-                what: "payee legal registration identifier",
-                setter: "payee.legalRegistrationId.schemeId",
-                xpath: "/ubl:Invoice/cac:PayeeParty/cac:PartyLegalEntity/cbc:CompanyID/@schemeID",
-            },
-        ];
-        const out = [];
-        for (const check of checks) {
-            if (blank(check.value))
-                continue;
-            const code = rules_references_normalise(check.value);
-            if (ICD_SCHEME_CODES_SET.has(code) || admitsDiga(inv, ctx, code))
-                continue;
-            out.push({
-                rule: "BR-CL-11",
-                field: check.field,
-                severity: "fatal",
-                message: `The scheme identifier on the ${check.what} (${check.subTerm}) is "${code}", which is not in the ISO 6523 ICD list.${rules_references_wrongCaseHint(check.value, ICD_SCHEME_CODES_SET)} A legal registration identifier is the number a company is entered under in a commercial register, and every member state runs its own — a German HRB number, a French SIREN and a Dutch KvK number are all "the registration number" and none of them means anything without the register being named. The scheme is what names it. Note that the scheme is optional: if you cannot map your register to an ICD code, leave it unset and emit the bare number rather than guessing.`,
-                fix: `Set ${check.setter} to an ISO 6523 ICD code: ${COMMON_ICD}. Do not put the register's name here as free text — the attribute is a code, and a name fails the list test however accurate it is.`,
-                example: `"legalRegistrationId": "HRB 12345", "legalRegistrationSchemeId": "0198"`,
-                xpath: check.xpath,
-                docsUrl: `${DOCS}/BR-CL-11`,
-            });
-        }
-        return out;
-    },
-    // BR-CL-13: Item classification identifier identification scheme identifier
-    // MUST be coded using one of the UNTDID 7143 list.
-    (inv, ctx) => {
-        const out = [];
-        for (const [lineIndex, line] of linesOf(inv).entries()) {
-            for (const [classIndex, classification] of (line?.itemClassifications ?? []).entries()) {
-                if (!classification)
-                    continue;
-                if (blank(classification.schemeId))
-                    continue; // BR-65 reports absence
-                const code = rules_references_normalise(classification.schemeId);
-                if (ITEM_CLASSIFICATION_SCHEME_CODES_SET.has(code) || (code === "CVD" && isXrCvd(inv, ctx)))
-                    continue;
-                out.push({
-                    rule: "BR-CL-13",
-                    field: "BT-158",
-                    severity: "fatal",
-                    message: `Classification ${classIndex + 1} on line ${lineIndex + 1} declares the scheme "${code}" (BT-158-1), which is not in UNTDID 7143 (${ITEM_CLASSIFICATION_SCHEME_CODES.length} codes).${rules_references_wrongCaseHint(classification.schemeId, ITEM_CLASSIFICATION_SCHEME_CODES_SET)} The scheme is carried as @listID on cbc:ItemClassificationCode and it is what turns the code into a lookup: customs, spend analysis and product-compliance checks all branch on it before reading the code. A scheme name invented for internal use — "UNSPSC", "eCl@ss", "internal" — is exactly the kind of value that fails here while looking entirely reasonable.`,
-                    fix: `Set line.itemClassifications[].schemeId to a UNTDID 7143 code: "HS" harmonised system, "MP" product/service identification number, "SRV" GS1 product classification, "TST" test specification, "ZZZ" mutually defined. Use "ZZZ" when the classification is one you and the buyer agreed bilaterally.`,
-                    example: `"itemClassifications": [{ "code": "43211508", "schemeId": "MP" }]`,
-                    xpath: `/ubl:Invoice/cac:InvoiceLine[${lineIndex + 1}]/cac:Item/cac:CommodityClassification[${classIndex + 1}]/cbc:ItemClassificationCode/@listID`,
-                    docsUrl: `${DOCS}/BR-CL-13`,
-                });
-            }
-        }
-        return out;
-    },
-    // BR-CL-15: Country codes in an invoice MUST be coded using ISO code list
-    // 3166-1.
-    //
-    // A distinct rule id from BR-CL-14 on an identical code list, because it
-    // binds a different element: cac:OriginCountry rather than cac:Country. The
-    // two are reported separately by KoSIT and are separate docs pages here.
-    (inv) => {
-        const out = [];
-        for (const [index, line] of linesOf(inv).entries()) {
-            if (blank(line?.originCountryCode))
-                continue;
-            const code = rules_references_normalise(line.originCountryCode);
-            if (COUNTRY_CODES_SET.has(code))
-                continue;
-            const greek = code.toUpperCase() === "EL"
-                ? ' "EL" is the VAT-number prefix for Greece; the country code is "GR".'
-                : "";
-            const uk = code.toUpperCase() === "UK"
-                ? ' The United Kingdom is "GB" in ISO 3166-1 — "UK" is a reserved code and is not in the list.'
-                : "";
-            out.push({
-                rule: "BR-CL-15",
-                field: "BT-159",
-                severity: "fatal",
-                message: `Line ${index + 1} declares an item country of origin (BT-159) of "${code}", which is not an ISO 3166-1 code.${greek}${uk}${rules_references_wrongCaseHint(line.originCountryCode, COUNTRY_CODES_SET)} Origin is a customs and trade-preference fact, not a shipping detail: it decides duty rates, preferential-origin claims and whether the goods fall under a sanctions or safeguard measure. It is checked under its own rule id, BR-CL-15, because it binds cac:OriginCountry — the same list as BR-CL-14 on a different element, so a report can show one failing while the other passes.`,
-                fix: `Set line.originCountryCode to the two-letter ISO 3166-1 code of the country where the item was produced — not where it shipped from, which is a different fact. Omit the field when origin is not relevant to the supply, as it usually is not for services.`,
-                example: `"originCountryCode": "CN"`,
-                xpath: `/ubl:Invoice/cac:InvoiceLine[${index + 1}]/cac:Item/cac:OriginCountry/cbc:IdentificationCode`,
-                docsUrl: `${DOCS}/BR-CL-15`,
-            });
-        }
-        return out;
-    },
-    // BR-CL-21: Item standard identifier scheme identifier MUST belong to the
-    // ISO 6523 ICD code list.
-    (inv, ctx) => {
-        const out = [];
-        for (const [index, line] of linesOf(inv).entries()) {
-            const standard = line?.standardItemId;
-            if (!standard || blank(standard.schemeId))
-                continue; // BR-64 reports absence
-            const code = rules_references_normalise(standard.schemeId);
-            if (ICD_SCHEME_CODES_SET.has(code) || admitsDiga(inv, ctx, code))
-                continue;
-            out.push({
-                rule: "BR-CL-21",
-                field: "BT-157",
-                severity: "fatal",
-                message: `Line ${index + 1} declares the item standard identifier scheme "${code}" (BT-157-1), which is not in the ISO 6523 ICD list.${rules_references_wrongCaseHint(standard.schemeId, ICD_SCHEME_CODES_SET)} Note that the scheme here is an ICD code, not the name of the numbering system: "GTIN", "EAN" and "UPC" all fail, however unambiguous they read, because the attribute holds a registry code rather than a label. BR-64 checks that a scheme is present at all; this rule checks that the one you gave exists.`,
-                fix: `Set line.standardItemId.schemeId to the ISO 6523 ICD code of the registry — "0160" for a GTIN, "0088" for a GLN-based article number, "0060" for a D-U-N-S-based one. If your identifier is not from a registered scheme, move it to line.sellerItemId (BT-155), which needs no scheme.`,
-                example: `"standardItemId": { "schemeId": "0160", "value": "04012345678901" }`,
-                xpath: `/ubl:Invoice/cac:InvoiceLine[${index + 1}]/cac:Item/cac:StandardItemIdentification/cbc:ID/@schemeID`,
-                docsUrl: `${DOCS}/BR-CL-21`,
-            });
-        }
-        return out;
-    },
-    // BR-CL-22: Tax exemption reason code identifier scheme identifier MUST
-    // belong to the CEF VATEX code list.
-    //
-    // The schematron upper-cases the element content before testing, so this is
-    // the one code-list rule in the standard that is genuinely case-insensitive.
-    (inv) => {
-        const codes = inv.vatExemptionReasonCodes;
-        if (!codes)
-            return null;
-        const out = [];
-        for (const [category, raw] of Object.entries(codes)) {
-            if (blank(raw))
-                continue;
-            const code = rules_references_normalise(raw);
-            if (VATEX_CODES_SET.has(code.toUpperCase()))
-                continue;
-            // S, Z, L and M must carry no exemption reason at all: BR-S-10, BR-Z-10,
-            // BR-AF-10 and BR-AG-10 forbid BT-120 and BT-121 on those breakdowns.
-            // Telling the caller to "correct" the code there would hand them a
-            // payload this same engine rejects under a different rule id, so the
-            // advice has to be deletion rather than substitution.
-            const reasonForbidden = category === "S" || category === "Z" || category === "L" || category === "M";
-            const forbiddingRule = category === "L" ? "BR-AF-10" : category === "M" ? "BR-AG-10" : `BR-${category}-10`;
-            const suggested = category === "AE"
-                ? "VATEX-EU-AE"
-                : category === "K"
-                    ? "VATEX-EU-IC"
-                    : category === "G"
-                        ? "VATEX-EU-G"
-                        : category === "O"
-                            ? "VATEX-EU-O"
-                            : "VATEX-EU-132-1B";
-            out.push({
-                rule: "BR-CL-22",
-                field: "BT-121",
-                severity: "fatal",
-                message: `The VAT exemption reason code (BT-121) supplied for category "${category}" is "${code}", which is not in the CEF VATEX list (${VATEX_CODES.length} codes). BT-121 is the machine-readable half of the exemption: BT-120 tells a human why no VAT was charged, and this code tells a tax administration which article of the VAT Directive the exemption rests on. Free text, a directive article written out longhand, or a national code that is not in the VATEX list will all fail. Unusually, the comparison is case-insensitive — the schematron upper-cases the value first — so case is the one thing that cannot be the problem here.`,
-                fix: reasonForbidden
-                    ? `Remove the "${category}" entry from vatExemptionReasonCodes entirely rather than correcting it. A breakdown in category ${category} must carry no exemption reason code (BT-121) and no reason text (BT-120) at all — ${forbiddingRule} forbids both — because ${category === "S"
-                        ? "a standard-rated supply is taxed, so there is no exemption to cite"
-                        : category === "Z"
-                            ? "zero rating is a rate, not an exemption: the supply is inside the VAT system and taxed at 0%"
-                            : `category ${category} charges ${category === "L" ? "IGIC in the Canary Islands" : "IPSI in Ceuta and Melilla"}, a tax actually levied on the supply, so claiming relief from it contradicts the breakdown`}. Substituting a valid VATEX code here would only trade this failure for that one. If you need to tell the buyer something about these amounts, use the invoice note (BT-22) or the line note (BT-127), which carry free text without making a VAT claim.`
-                    : `Set vatExemptionReasonCodes["${category}"] to a VATEX code — for category ${category} that is normally "${suggested}"${suggested === "VATEX-EU-132-1B"
-                        ? " or another article-specific code such as \"VATEX-EU-132-1A\", since an exempt supply is exempt under a named article"
-                        : ""}. Leave the code unset and supply only vatExemptionReasons text if none of the codes fits.`,
-                example: reasonForbidden
-                    ? `"vatExemptionReasonCodes": { }, "lines": [{ "id": "1", "description": "Beratung", "quantity": 1, "unitCode": "C62", "unitPrice": 100, "vatCategory": "${category}", "vatRate": ${category === "S" ? 19 : category === "Z" ? 0 : category === "L" ? 7 : 10} }]`
-                    : `"vatExemptionReasonCodes": { "${category}": "${suggested}" }`,
-                xpath: "/ubl:Invoice/cac:TaxTotal/cac:TaxSubtotal/cac:TaxCategory/cbc:TaxExemptionReasonCode",
-                docsUrl: `${DOCS}/BR-CL-22`,
-            });
-        }
-        return out;
-    },
-    // BR-CL-24: For Mime code in attribute use MIMEMediaType.
-    (inv, ctx) => {
-        const out = [];
-        for (const [index, doc] of (inv.supportingDocuments ?? []).entries()) {
-            const attachment = doc?.attachment;
-            if (!attachment || blank(attachment.mimeCode))
-                continue;
-            const code = rules_references_normalise(attachment.mimeCode);
-            if (MIME_CODES_SET.has(code) || (code === "application/xml" && isXrExtension(inv, ctx)))
-                continue;
-            const position = supportingDocumentPosition(inv, index);
-            out.push({
-                rule: "BR-CL-24",
-                field: "BT-125",
-                severity: "fatal",
-                message: `The attachment on supporting document ${index + 1} declares the mime code "${code}" (BT-125-1), which EN 16931 does not admit. The list has exactly ${MIME_CODES.length} entries — "application/pdf", "image/png", "image/jpeg", "text/csv", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" and "application/vnd.oasis.opendocument.spreadsheet" — and the shortness is the point: an invoice attachment has to be openable by a receiver, without the sender's software, ten years from now, and without executing anything. That rules out archives (which can hide anything), word-processor formats with macro capability, and vector formats that carry script. A perfectly legitimate ZIP of evidence still fails.`,
-                fix: `Set supportingDocuments[].attachment.mimeCode to one of the six admitted values — "application/pdf" is the safe default, and converting to PDF is usually easier than arguing with a receiving portal. Use externalUri (BT-124) to point at a document you cannot embed in an accepted format.`,
-                example: `"attachment": { "filename": "timesheet.pdf", "mimeCode": "application/pdf", "content": "JVBERi0xLjQK" }`,
-                xpath: `${additionalDocumentReferencePath(position)}/cac:Attachment/cbc:EmbeddedDocumentBinaryObject/@mimeCode`,
-                docsUrl: `${DOCS}/BR-CL-24`,
-            });
-        }
-        return out;
-    },
-    // BR-CL-26: Delivery location identifier scheme identifier MUST belong to
-    // the ISO 6523 ICD code list.
-    (inv, ctx) => {
-        const schemeId = inv.deliverToLocationId?.schemeId;
-        if (blank(schemeId))
-            return null;
-        const code = rules_references_normalise(schemeId);
-        if (ICD_SCHEME_CODES_SET.has(code) || admitsDiga(inv, ctx, code))
-            return null;
-        return err({
-            rule: "BR-CL-26",
-            field: "BT-71",
-            severity: "fatal",
-            message: `The scheme identifier on the deliver-to location identifier (BT-71-1) is "${code}", which is not in the ISO 6523 ICD list.${rules_references_wrongCaseHint(schemeId, ICD_SCHEME_CODES_SET)} BT-71 is how an invoice names a delivery point precisely enough to be matched automatically — a warehouse door, a ward, a store — where the postal address alone is ambiguous because several locations share it. That matching is only possible if the receiver knows which registry the identifier belongs to, which is what the scheme says.`,
-            fix: `Set deliverToLocationId.schemeId to an ISO 6523 ICD code — "0088" for a GLN, which is what almost every delivery-point identifier in practice is. Drop the schemeId and keep the bare value if the identifier is one you and the buyer agreed privately.`,
-            example: `"deliverToLocationId": { "schemeId": "0088", "value": "4304171000002" }`,
-            xpath: "/ubl:Invoice/cac:Delivery/cac:DeliveryLocation/cbc:ID/@schemeID",
-            docsUrl: `${DOCS}/BR-CL-26`,
-        });
     },
 ];
 
@@ -78938,6 +81170,16 @@ const OBJECT_ARRAYS = new Set([
 ]);
 /** Maps whose values must be text. */
 const STRING_MAPS = new Set(["vatExemptionReasons", "vatExemptionReasonCodes"]);
+// Restrict object checks to model paths. Unrelated metadata can reuse a name.
+const OBJECT_FIELDS = new Set([
+    "seller", "buyer", "payee", "taxRepresentative", "payment", "deliverTo",
+    "invoicingPeriod", "invoicedObjectIdentifier", "deliverToLocationId", "declaredTotals",
+    "seller.address", "seller.contact", "seller.identifier", "seller.electronicAddress",
+    "buyer.address", "buyer.contact", "buyer.identifier", "buyer.electronicAddress",
+    "payee.identifier", "payee.legalRegistrationId", "taxRepresentative.address",
+    "payment.card", "payment.directDebit", "vatExemptionReasons", "vatExemptionReasonCodes",
+]);
+const LINE_OBJECTS = new Set(["period", "objectIdentifier", "standardItemId"]);
 /** Reader-internal bookkeeping in declaredTotals, not caller input. */
 const SKIPPED_DECLARED = new Set(["defects", "overPrecise"]);
 const PROFILES = new Set(["en16931", "xrechnung-ubl", "xrechnung-cii", "facturx-en16931", "peppol-bis-3"]);
@@ -78984,7 +81226,7 @@ function termOf(path) {
 }
 const rules_representable_show = (path) => path.map((p, i) => (typeof p === "number" ? `[${p}]` : i === 0 ? p : `.${p}`)).join("");
 function rules_representable_finding(path, rule, severity, message, fix) {
-    return { rule, field: termOf(path), severity, message, fix, docsUrl: LIMITS_DOCS };
+    return { rule, field: termOf(path), severity, message, fix, docsUrl: rule_kit_LIMITS_DOCS };
 }
 function wrongType(path, expected, value) {
     return rules_representable_finding(path, "ATW-INPUT-TYPE", "fatal", `${rules_representable_show(path)} should be ${expected}, but it is ${kindOf(value)}. The rules and the generators rely on the InvoiceInput types.`, `Set ${rules_representable_show(path)} to ${expected}, or leave it out. A value parsed from JSON or a form is the usual cause: "19" where 19 is expected, or null for a field that is simply absent.`);
@@ -78996,13 +81238,22 @@ function rules_representable_walk(value, path, out, seen) {
     if (value === undefined)
         return;
     if (typeof key === "string") {
+        if ((value === null || typeof value !== "object" || Array.isArray(value)) &&
+            ((path.length === 1 && OBJECT_FIELDS.has(key)) ||
+                (path.length === 2 && OBJECT_FIELDS.has(path[0] + "." + key)) ||
+                (path.length === 3 && typeof parent === "number" &&
+                    ((path[0] === "lines" && LINE_OBJECTS.has(key)) ||
+                        (path[0] === "supportingDocuments" && key === "attachment"))))) {
+            out.push(wrongType(path, "an object", value));
+            return;
+        }
         if (NUMBER_KEYS.has(key) && typeof value !== "number") {
             out.push(wrongType(path, "a number", value));
             return;
         }
         // legalRegistrationId is text on a party and { value, schemeId } on the
         // payee (BT-61), the one key the model types two ways.
-        const payeeShape = path[0] === "payee" && key === "legalRegistrationId" && value !== null && typeof value === "object" && !Array.isArray(value);
+        const payeeShape = path.length === 2 && path[0] === "payee" && key === "legalRegistrationId";
         if (STRING_KEYS.has(key) && typeof value !== "string" && !payeeShape) {
             out.push(wrongType(path, "text", value));
             return;
@@ -79085,8 +81336,26 @@ function rules_representable_walk(value, path, out, seen) {
     }
 }
 const representableRules = [
-    (inv) => {
+    (inv, ctx) => {
         const out = [];
+        // XML has already been written. Its original rates are judged as supplied.
+        if (!ctx?.document) {
+            for (const group of ["lines", "allowances", "charges"]) {
+                const entries = inv[group];
+                if (!Array.isArray(entries))
+                    continue;
+                entries.forEach((entry, i) => {
+                    const rate = entry?.vatRate;
+                    if (typeof rate !== "number" || !Number.isFinite(rate) || rate <= 0 || rate > MAX_VAT_RATE)
+                        return;
+                    const emitted = roundTo(rate, VAT_RATE_DECIMALS);
+                    if (Math.abs(rate - emitted) <= Number.EPSILON * Math.abs(rate) * 4)
+                        return;
+                    const path = [group, i, "vatRate"];
+                    out.push(rules_representable_finding(path, "ATW-VAT-RATE-ROUNDED", "warning", `The export rounds ${rules_representable_show(path)} from ${rate}% to ${emitted}%. This can change the tax amount.`, "Compare the rate and tax amount with your ledger. If they differ, use an export that preserves the required rate."));
+                });
+            }
+        }
         rules_representable_walk(inv, [], out, new Set());
         // An unknown profile validated clean and was then refused by the
         // generator (fuzz run, 2026-09-23).
@@ -79098,7 +81367,7 @@ const representableRules = [
                 severity: "fatal",
                 message: `profile is ${kindOf(profile)}, which is not a profile this library knows. It decides which rule set applies and which document the generators write.`,
                 fix: `Set profile to one of ${[...PROFILES].join(", ")}.`,
-                docsUrl: LIMITS_DOCS,
+                docsUrl: rule_kit_LIMITS_DOCS,
             });
         }
         return out;
@@ -79400,8 +81669,8 @@ const vatRules = [
     (inv, ctx) => {
         const out = [];
         for (const category of REASON_REQUIRED) {
-            if (category === "E")
-                continue; // BR-E-10, in rules.ts
+            if (ctx?.document || category === "E")
+                continue; // Source groups are checked individually in document-rules.ts.
             if (!usesCategoryAnywhere(inv, category, ctx))
                 continue;
             const supplied = inv.vatExemptionReasons?.[category];
@@ -79633,7 +81902,7 @@ const vatRules = [
                 fix: `If you meant ${meant}%, set ${read ? "the rate" : places.length === 1 ? `${paths[0]}.vatRate` : "vatRate"} to ${meant}: multiply a rate your system stores as a fraction by 100 before it reaches the invoice${places.length > 1 ? ", which corrects every entry above at once" : ""}. If ${written}% really is the rate, leave it; this is a warning, and the regulation allows the value.`,
                 example: `"vatCategory": "${category}", "vatRate": ${meant}`,
                 xpath: places[0].xpath,
-                docsUrl: LIMITS_DOCS,
+                docsUrl: rule_kit_LIMITS_DOCS,
             });
         }
         return out;
@@ -79889,57 +82158,13 @@ const extendedRules = [
     ...defaultsRules,
 ];
 
-;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/defaults.js
-
-
-/**
- * Everything the engine fills in from business facts, in one pass.
- *
- * Two things today: the VAT scenarios (`applyVatScenarios`) and the payment
- * means code inferred from the payment account (`payment-means.ts`). They are
- * one function rather than two options because `validateInput` and both
- * generators must apply exactly the same set, in the same order, or a caller
- * would validate one document and send another. `applyVatScenarios` stays
- * exported on its own for a caller who wants the VAT half only.
- *
- * The two halves touch disjoint fields (lines, allowances, charges and the
- * exemption maps; `payment.meansCode`), so their order cannot change the
- * result. An input neither applies to comes back as the same object.
- */
-/**
- * The explicit invoice, without the notes. What the generators and
- * `runInputRules` call.
- */
-function defaults_expandDefaults(input) {
-    return payment_means_expandPaymentMeans(expandVatScenarios(input));
-}
-/**
- * Fill in every code the facts imply, and say what was filled.
- *
- * `applyVatScenarios`, then the payment means code: when `payment.meansCode`
- * is left out (absent, not empty), it becomes `"59"` for a direct-debit
- * mandate in euro (`"49"` otherwise), or, with an IBAN, `"58"` when the
- * currency is EUR and the IBAN's country is in the SEPA scheme (`"30"`
- * otherwise). Each inference is one `ATW-PAYMENT-MEANS-INFERRED` note, after
- * the scenarios' `ATW-VAT-SCENARIO-APPLIED` notes.
- *
- * This is the pass `validateInput`, `generateXRechnungUBL` and `generateCii`
- * apply before anything else, so `applyDefaults(facts).invoice` is the
- * invoice they judge and write. Pure; an input with nothing to fill comes
- * back as the same object with no notes.
- */
-function applyDefaults(input) {
-    const vat = applyVatScenarios(input);
-    const inference = inferPaymentMeans(vat.invoice);
-    if (!inference)
-        return vat;
-    return {
-        invoice: expandPaymentMeans(vat.invoice),
-        notes: [...vat.notes, paymentMeansNote(vat.invoice, inference)],
-    };
-}
-
 ;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/rules.js
+
+
+
+
+
+
 
 
 
@@ -80123,8 +82348,6 @@ const rules_CATEGORY_NAMES = {
 };
 const rules_err = (e) => e;
 const rules_usesCategory = (inv, cat) => linesOf(inv).some((l) => l?.vatCategory === cat);
-/** BT-31 or BT-32 — either satisfies the "seller is tax-identified" family of rules. */
-const rules_sellerTaxIdentified = (seller) => !rules_blank(seller.vatId) || !rules_blank(seller.taxRegistrationId);
 // ---------------------------------------------------------------------------
 // Data-driven rule families
 // ---------------------------------------------------------------------------
@@ -80267,7 +82490,6 @@ const baseInputRules = [
     (inv, ctx) => {
         if (rules_blank(inv.issueDate)) {
             return rules_err({
-                ...dateFeedback("issueDate", inv.issueDate, ctx?.document),
                 rule: "BR-03",
                 field: "BT-2",
                 severity: "fatal",
@@ -80276,11 +82498,11 @@ const baseInputRules = [
                 example: `"issueDate": "2026-08-09"`,
                 xpath: "/ubl:Invoice/cbc:IssueDate",
                 docsUrl: `${rules_DOCS}/BR-03`,
+                ...dateFeedback("issueDate", inv.issueDate, ctx?.document),
             });
         }
         if (!ISO_DATE.test(inv.issueDate)) {
             return rules_err({
-                ...dateFeedback("issueDate", inv.issueDate, ctx?.document),
                 rule: "BR-03",
                 field: "BT-2",
                 severity: "fatal",
@@ -80292,6 +82514,7 @@ const baseInputRules = [
                 example: `"issueDate": "2026-08-09"`,
                 xpath: "/ubl:Invoice/cbc:IssueDate",
                 docsUrl: `${rules_DOCS}/BR-03`,
+                ...dateFeedback("issueDate", inv.issueDate, ctx?.document),
             });
         }
         return null;
@@ -80609,12 +82832,12 @@ const baseInputRules = [
     // VAT identifier (BT-31) or a tax representative's (BT-63). A seller with a
     // Steuernummer and no USt-IdNr. passed here and was rejected by the
     // regulator's own validator.
-    (inv) => {
+    (inv, ctx) => {
         if (!inv.seller)
             return null;
         const representativeVatId = inv.taxRepresentative?.vatId;
         const withVatId = !rules_blank(inv.seller.vatId) || !rules_blank(representativeVatId);
-        const withAnyTaxId = rules_sellerTaxIdentified(inv.seller) || !rules_blank(representativeVatId);
+        const withAnyTaxId = sellerTaxIdentified(inv.seller, ctx) || !rules_blank(representativeVatId);
         const out = [];
         for (const spec of SELLER_TAX_ID_RULES) {
             if (!rules_usesCategory(inv, spec.category))
@@ -80730,20 +82953,22 @@ const baseInputRules = [
         return out;
     },
     // BR-{Z,E,AE,IC,G}-05: these categories fix the rate at zero.
-    (inv) => {
+    (inv, ctx) => {
         const out = [];
         for (const [index, line] of linesOf(inv).entries()) {
             const spec = ZERO_RATE_LINE_RULES.find((s) => s.category === line.vatCategory);
             if (!spec)
                 continue;
-            if (line.vatRate === undefined || line.vatRate === 0)
+            // Generation supplies zero by default. An exported invoice has to
+            // state the rate itself, even if no tax is due.
+            if (line.vatRate === 0 || (line.vatRate === undefined && !ctx?.document))
                 continue;
             out.push({
                 rule: spec.rule,
                 field: "BT-152",
                 severity: "fatal",
-                message: `Line ${index + 1} uses VAT category ${spec.category} (${rules_CATEGORY_NAMES[spec.category]}), so the invoiced item VAT rate (BT-152) must be 0, but it is ${line.vatRate}. No VAT is charged on this line, so any non-zero rate would make the document's VAT breakdown disagree with its totals.`,
-                fix: `Set line.vatRate to 0 (or omit it) for category ${spec.category}. If you did mean to charge ${line.vatRate}% VAT, the category should be S instead.`,
+                message: `Line ${index + 1} uses VAT category ${spec.category} (${rules_CATEGORY_NAMES[spec.category]}), so the invoiced item VAT rate (BT-152) must be 0, but it is ${line.vatRate ?? "missing"}. No VAT is charged on this line, so any non-zero rate would make the document's VAT breakdown disagree with its totals.`,
+                fix: ctx?.document ? "Check the line’s VAT category. If it is correct, include an explicit zero rate in the exported line." : `Set line.vatRate to 0 (or omit it) for category ${spec.category}. If you did mean to charge ${line.vatRate}% VAT, the category should be S instead.`,
                 example: `"vatCategory": "${spec.category}", "vatRate": 0`,
                 xpath: `/ubl:Invoice/cac:InvoiceLine[${index + 1}]/cac:Item/cac:ClassifiedTaxCategory/cbc:Percent`,
                 docsUrl: `${rules_DOCS}/${spec.rule}`,
@@ -80785,7 +83010,7 @@ const baseInputRules = [
         return out;
     },
     // BR-E-10: exempt breakdowns need a reason; there is no standard default text.
-    (inv) => rules_usesCategory(inv, "E") &&
+    (inv, ctx) => !ctx?.document && rules_usesCategory(inv, "E") &&
         rules_blank(inv.vatExemptionReasons?.E) &&
         rules_blank(inv.vatExemptionReasonCodes?.E)
         ? rules_err({
@@ -80832,8 +83057,16 @@ const baseInputRules = [
                 rule,
                 field,
                 severity: "fatal",
+                ...compareTotals(inv.currency, field, declaredValue, computedValue),
+                ...(field === "BT-115" ? { xpath: `${xpathRoot(inv)}/cac:LegalMonetaryTotal/cbc:PayableAmount` } : {}),
                 message: `${rule} requires ${formula}. You declared ${round2(declaredValue).toFixed(2)} for ${field}, but ${source} ${computedValue.toFixed(2)} — a difference of ${delta > 0 ? "+" : ""}${delta.toFixed(2)} ${inv.currency}. ${why}`,
-                fix: `Either correct the line data so it sums to your declared figure, or drop declaredTotals.${field === "BT-106" ? "lineExtensionAmount" : field === "BT-109" ? "taxExclusiveAmount" : field === "BT-110" ? "taxAmount" : field === "BT-112" ? "taxInclusiveAmount" : "payableAmount"} and let the library compute it. Note that EN 16931 sums *rounded* line amounts: round each line to 2 decimals first, then add — rounding only the final sum drifts by a cent or two on long invoices.`,
+                fix: (field === "BT-106" ? "Round each line to 2 decimals first, then add the line amounts. "
+                    : field === "BT-109" ? "Start with the sum of the lines. Subtract invoice discounts and add invoice charges. "
+                        : field === "BT-110" ? "Round the VAT for each group to two decimals, then add those amounts. "
+                            : field === "BT-112" ? "Add the VAT total to the amount before VAT. "
+                                : "Confirm cleared payments in the ledger before changing the balance. If a deposit is disputed, wait for proof. Start with the total including VAT. Subtract prepayments and add the signed rounding amount. " +
+                                    (rule === "BR-DEX-09" ? "Include signed third-party payments. " : "")) +
+                    "Check those figures against your records. Correct the source entry or total that disagrees and check the invoice again.",
                 example: `"declaredTotals": { "${field === "BT-106" ? "lineExtensionAmount" : field === "BT-109" ? "taxExclusiveAmount" : field === "BT-110" ? "taxAmount" : field === "BT-112" ? "taxInclusiveAmount" : "payableAmount"}": ${computedValue.toFixed(2)} }`,
                 docsUrl: `${rules_DOCS}/${rule}`,
             });
@@ -80921,7 +83154,7 @@ const baseInputRules = [
         compare(declared.payableAmount, round2(stated(declared.taxInclusiveAmount, computed.taxInclusiveAmount) -
             computed.paidAmount +
             computed.roundingAmount + (thirdParty ?? 0)), thirdParty === undefined ? "BR-CO-16" : "BR-DEX-09", "BT-115", thirdParty !== undefined ? "BT-115 to equal BT-112 − BT-113 + BT-114 + signed third-party payments" :
-            "the amount due for payment (BT-115) to equal BT-112 − paid amount (BT-113) + rounding amount (BT-114)", "BT-113 (paid amount) is subtracted and BT-114 (rounding amount) is added — and BT-114 is signed, so a rounding-down carries a negative value. A payable amount that equals BT-112 on an invoice with a deposit is the usual shape of this failure.", CHAINED);
+            "the amount due for payment (BT-115) to equal BT-112 − paid amount (BT-113) + rounding amount (BT-114)", "BT-113 (paid amount) is subtracted and BT-114 (rounding amount) is added — and BT-114 is signed, so a rounding-down carries a negative value. The difference alone cannot tell you whether a payment cleared.", CHAINED);
         return out;
     },
     // --- BR-CO-10 / BR-*-08 / BR-CO-17 against declared line and group figures
@@ -80969,26 +83202,28 @@ const baseInputRules = [
         // same corruption there through the sum.
         const declaredLines = declared.lineNetAmounts;
         if (declaredLines && (rules_isPeppol(inv) || rules_isXRechnung(inv))) {
+            const sources = sourceLines(ctx?.document?.root);
             for (const [index, stated] of declaredLines.entries()) {
                 if (typeof stated !== "number" || !Number.isFinite(stated))
                     continue;
                 const derived = outcome.threw ? peppolLine(lines[index]) : outcome.totals.lineNetAmounts[index];
                 if (derived === undefined)
                     continue;
-                // The Peppol rule's own slack: `u:slack(exp, val, 0.02)`, i.e. 0.02 of
-                // the invoice currency (0.5 for HUF). Not an exact comparison — a
-                // sender who rounded the price rather than the line is inside it.
-                const slack = inv.currency?.toUpperCase() === "HUF" ? 0.5 : 0.02;
-                if (Math.abs(stated - derived) <= slack)
-                    continue;
+                // KoSIT widens HUF tolerance. OpenPeppol 3.0.21 uses 0.02 for all currencies.
+                const hufXr = rules_isXRechnung(inv) && inv.currency?.toUpperCase() === "HUF";
+                const slack = hufXr ? 0.5 : 0.02;
                 const line = lines[index];
+                let pair;
+                if (!line || (lineMatches(line, stated, hufXr, sources[index], value => { pair = value; }) ?? (Math.abs(stated - derived) <= slack)))
+                    continue;
                 out.push({
                     rule: "PEPPOL-EN16931-R120",
                     field: "BT-131",
                     // KoSIT v2.6.0 peppol-into-xr.xsl changes this flag to warning.
                     severity: isXr3Document(inv, ctx) ? "warning" : "fatal",
-                    message: `Line ${line?.id ?? index + 1} states a net amount (BT-131) of ${round2(stated).toFixed(2)}, but its own quantity, price and line-level allowances and charges compute to ${derived.toFixed(2)} — a difference of ${round2(round2(stated) - derived) > 0 ? "+" : ""}${round2(round2(stated) - derived).toFixed(2)} ${inv.currency}. The line net amount is not a figure you get to state independently: it is BT-129 × (BT-146 / BT-149) − Σ BT-136 + Σ BT-141.`,
-                    fix: `Either correct the quantity (BT-129), the item net price (BT-146), the base quantity (BT-149) or the line allowances and charges so they produce ${round2(stated).toFixed(2)}, or drop declaredTotals.lineNetAmounts and let the library compute the line. Round the line once, at the end, to two decimals — rounding the price first is the usual cause of a one-cent break.`,
+                    ...compareAmounts(inv.currency, "BT-131", pair, index),
+                    message: `Line ${line.id ?? index + 1} states a net amount of ${stated}. Its quantity, price, charges and discounts differ from that amount by more than ${slack} ${inv.currency}.`,
+                    fix: "Confirm the quantity, price, discounts and charges against the order or delivery record before changing the line total. Multiply the quantity by the net price divided by its base quantity. Add line charges and deduct line discounts. Keep the original price precision until you calculate the total.",
                     example: `"quantity": ${line?.quantity ?? 1}, "unitPrice": ${line?.unitPrice ?? 0}`,
                     xpath: `/ubl:Invoice/cac:InvoiceLine[${index + 1}]/cbc:LineExtensionAmount`,
                     docsUrl: `${rules_DOCS}/PEPPOL-EN16931-R120`,
@@ -81007,9 +83242,7 @@ const baseInputRules = [
         // are the summands. Without this, a stated BT-106 that matched the *derived*
         // line total passed while KoSIT compared it against the *stated* one.
         if (declaredLines && declaredLines.some((value) => typeof value === "number")) {
-            const statedSum = round2(declaredLines.reduce((sum, value) => typeof value === "number" && Number.isFinite(value)
-                ? sum + round2(value)
-                : sum, 0));
+            const statedSum = sumAmounts(declaredLines.filter((v) => typeof v === "number" && Number.isFinite(v)));
             const target = typeof declared.lineExtensionAmount === "number" &&
                 Number.isFinite(declared.lineExtensionAmount)
                 ? round2(declared.lineExtensionAmount)
@@ -81019,7 +83252,8 @@ const baseInputRules = [
                     rule: "BR-CO-10",
                     field: "BT-106",
                     severity: "fatal",
-                    message: `BR-CO-10 requires the sum of invoice line net amounts (BT-106) to equal Σ BT-131. The lines state ${statedSum.toFixed(2)} between them, against a BT-106 of ${target.toFixed(2)} — a difference of ${round2(statedSum - target) > 0 ? "+" : ""}${round2(statedSum - target).toFixed(2)} ${inv.currency}.`,
+                    ...compareTotals(inv.currency, "BT-106", declared.lineExtensionAmount, statedSum),
+                    message: `BR-CO-10 requires the sum of invoice line net amounts (BT-106) to equal Σ BT-131. The lines state ${statedSum.toFixed(2)} between them, against a BT-106 of ${target.toFixed(2)} — a difference of ${round2(target - statedSum) > 0 ? "+" : ""}${round2(target - statedSum).toFixed(2)} ${inv.currency}.`,
                     fix: `Correct whichever of the two is wrong. The sum is of the *stated* line amounts, each rounded to two decimals first, so a line whose own arithmetic is also wrong shows up separately as PEPPOL-EN16931-R120.`,
                     example: `"declaredTotals": { "lineExtensionAmount": ${statedSum.toFixed(2)} }`,
                     xpath: "/ubl:Invoice/cac:LegalMonetaryTotal/cbc:LineExtensionAmount",
@@ -81030,56 +83264,43 @@ const baseInputRules = [
         // --- BR-{S,Z,E,AE,IC,G,O,AF,AG}-08 and BR-CO-17, per breakdown group.
         const declaredSubtotals = declared.subtotals;
         if (declaredSubtotals && declaredSubtotals.length > 0) {
-            // Category O has no rate in the model (BT-119 is not stated for it), but
-            // documents commonly write 0. Keyed on the rate, the stated O group then
-            // matched nothing and its -08 check never ran (differential test,
-            // 2026-09-23: BR-O-08 missed). O is keyed on the category alone.
-            const key = (category, rate) => category === "O"
-                ? "O|"
-                : `${category ?? ""}|${rate === undefined ? "" : round2(rate)}`;
-            const computedByKey = new Map(computed.subtotals.map((sub) => [key(sub.category, sub.rate), sub]));
-            // The group's taxable amount as the document *states* it: the computed
-            // group total, with each line's contribution swapped for the amount that
-            // line writes. The document allowances and charges in the group are
-            // already in the computed figure and are stated nowhere else, so they
-            // carry through untouched.
-            //
-            // This is the same principle as BR-CO-10 above — the schematron sums what
-            // is written on the lines, not what they ought to compute to — and the
-            // `-08` family has to follow it or it contradicts its own neighbour.
-            // Comparing a stated BT-116 against the *derived* group total reported a
-            // BR-S-08 that KoSIT does not: 80 lines each stating a cent or two more
-            // than their own arithmetic gives, every one of them inside
-            // PEPPOL-EN16931-R120's own 0.02 slack and so legitimate individually,
-            // put the group 1.60 out and tripped a rule the document does not break.
-            const statedGroupDelta = new Map();
-            if (declaredLines) {
-                for (const [index, statedLine] of declaredLines.entries()) {
-                    if (typeof statedLine !== "number" || !Number.isFinite(statedLine))
-                        continue;
-                    const derived = computed.lineNetAmounts[index];
-                    const line = lines[index];
-                    if (derived === undefined || !line)
-                        continue;
-                    const groupKey = key(line.vatCategory, totals_effectiveRate(line));
-                    statedGroupDelta.set(groupKey, round2((statedGroupDelta.get(groupKey) ?? 0) + (round2(statedLine) - derived)));
-                }
+            // Compare the buyer's XML as written. Generation rounds rates to two
+            // places, but a line at 7.0001% cannot support a breakdown at 7%.
+            // The source line total takes precedence over the price calculation:
+            // legitimate rounding within R120 can accumulate over many lines.
+            const fromXml = declared.syntax !== undefined;
+            // Keep the literal CII code for XPath-based rules. For the sum,
+            // XML padding alone cannot move a line into a different VAT group.
+            const sumCategory = (code) => declared.syntax === "cii" && typeof code === "string" ? trimXmlSpace(code) : code;
+            const rates = fromXml && ctx?.document ? sourceVatRates(inv, ctx.document.root) : undefined;
+            const key = (item, category, rate) => {
+                // Only standard, IGIC and IPSI groups partition their sums by rate.
+                // Exempt and zero-rate groups sum by category even on a bad rate.
+                if (category !== "S" && category !== "L" && category !== "M")
+                    return category ?? "";
+                return `${category}|${rate === undefined ? "" : fromXml ? rates?.get(item) ?? rate : round2(rate)}`;
+            };
+            const groups = new Map();
+            const add = (item, category, rate, amount) => {
+                if (!Number.isFinite(amount))
+                    return;
+                const id = key(item, sumCategory(category), rate);
+                groups.set(id, (groups.get(id) ?? 0n) + toCents(amount));
+            };
+            for (const [index, line] of lines.entries()) {
+                if (!line)
+                    continue;
+                const amount = declaredLines?.[index];
+                add(line, line.vatCategory, fromXml ? line.vatRate : totals_effectiveRate(line), typeof amount === "number" && Number.isFinite(amount) ? amount : computed.lineNetAmounts[index] ?? 0);
             }
-            for (const stated of declaredSubtotals) {
-                const groupKey = key(stated.category, stated.rate);
-                const computedGroup = computedByKey.get(groupKey);
-                const match = computedGroup
-                    ? {
-                        ...computedGroup,
-                        taxableAmount: round2(computedGroup.taxableAmount + (statedGroupDelta.get(groupKey) ?? 0)),
-                    }
-                    : // No line, allowance or charge has this category and rate: the
-                        // official rule sums nothing, gets 0, and compares (a stated group
-                        // at a rate no line carries was missed until 2026-09-23). Only on a
-                        // document; JSON input groups are keyed identically by construction.
-                        inv.declaredTotals?.syntax !== undefined && stated.category
-                            ? { taxableAmount: 0 }
-                            : undefined;
+            for (const { entry, isCharge } of allowanceChargesOf(inv, ctx)) {
+                add(entry, entry.vatCategory, fromXml ? entry.vatRate : totals_effectiveAllowanceChargeRate(entry), isCharge ? entry.amount : -entry.amount);
+            }
+            for (const [groupIndex, stated] of declaredSubtotals.entries()) {
+                const category = sumCategory(stated.category);
+                const amount = groups.get(key(stated, category, stated.rate));
+                const match = amount !== undefined ? { taxableAmount: Number(amount) / 100 }
+                    : fromXml && category ? { taxableAmount: 0 } : undefined;
                 // BT-116, against what the lines in that group state between them.
                 // In UBL the `-08` family's tolerance is the schematron's own ±1 whole
                 // unit of currency, signed on both sides (see `withinSignedTolerance`),
@@ -81089,23 +83310,34 @@ const baseInputRules = [
                 // Z, E, AE, K and G keep the ±1. A differential run against KoSIT on
                 // 2026-09-23 found 60 CII documents passed here and rejected there.
                 const syntax = inv.declaredTotals?.syntax;
-                const exact = syntax !== undefined && EXACT_08[syntax].has(stated.category ?? "S");
-                const agrees = (a, b) => exact ? round2(a) === round2(b) : withinSignedTolerance(a, b);
-                if (match && stated.category !== "B" &&
-                    typeof stated.taxableAmount === "number" &&
-                    Number.isFinite(stated.taxableAmount) &&
-                    !agrees(round2(stated.taxableAmount), match.taxableAmount)) {
-                    const rule = stated.category
-                        ? `BR-${CATEGORY_RULE_INFIX[stated.category] ?? "S"}-08`
+                const exact = syntax !== undefined && EXACT_08[syntax].has(category ?? "S");
+                // A UBL rate group needs a matching line or adjustment even if
+                // its base is zero. Without that link an empty sum can look correct.
+                const missingRate = syntax === "ubl" && !exact && amount === undefined &&
+                    (category === "S" || category === "L" || category === "M");
+                const actual = stated.taxableAmount;
+                const agrees = (a, b) => exact ? round2(a) === round2(b)
+                    : syntax === "ubl" ? withinUblBaseTolerance(a, b) : withinSignedTolerance(a, b);
+                if (match && category !== "B" &&
+                    typeof actual === "number" && Number.isFinite(actual) &&
+                    (missingRate || !agrees(round2(actual), match.taxableAmount) ||
+                        (syntax === "ubl" && Math.abs(round2(actual - match.taxableAmount)) === 1))) {
+                    const rule = category
+                        ? `BR-${CATEGORY_RULE_INFIX[category] ?? "S"}-08`
                         : "BR-S-08";
-                    const delta = round2(round2(stated.taxableAmount) - match.taxableAmount);
+                    const delta = round2(round2(actual) - match.taxableAmount);
+                    const boundary = !missingRate && agrees(round2(actual), match.taxableAmount);
                     out.push({
                         rule,
                         field: "BT-116",
-                        severity: "fatal",
-                        message: `The VAT breakdown for category ${stated.category ?? "?"}${stated.rate === undefined ? "" : ` at ${stated.rate}%`} states a taxable amount (BT-116) of ${round2(stated.taxableAmount).toFixed(2)}, but the lines and document allowances and charges in that group come to ${match.taxableAmount.toFixed(2)} between them — a difference of ${delta > 0 ? "+" : ""}${delta.toFixed(2)} ${inv.currency}. ${rule} requires the two to agree${exact ? ` exactly: the ${syntax?.toUpperCase()} binding of this rule allows no tolerance` : ""}, and the summands are the line amounts the document states (BT-131), not what those lines compute to.`,
-                        fix: `BT-116 is Σ BT-131 for the group, less the document allowances (BT-92) in it and plus the document charges (BT-99) in it. Correct the group's lines, or drop declaredTotals.subtotals and let the library compute the breakdown.`,
-                        example: `"declaredTotals": { "subtotals": [{ "category": "${stated.category ?? "S"}", "taxableAmount": ${match.taxableAmount.toFixed(2)} }] }`,
+                        severity: boundary ? "warning" : "fatal",
+                        ...(amount === undefined ? {} : compareTotals(inv.currency, "BT-116", actual, match.taxableAmount, groupIndex)),
+                        message: missingRate
+                            ? `No line, allowance or charge uses the rate ${stated.rate ?? "(missing)"}% shown in this VAT breakdown. The rate must also appear on a line or adjustment.`
+                            : `The VAT breakdown for category ${category ?? "?"}${stated.rate === undefined ? "" : ` at ${stated.rate}%`} states a taxable amount (BT-116) of ${round2(actual).toFixed(2)}. The lines and adjustments come to ${match.taxableAmount.toFixed(2)}, a difference of ${delta > 0 ? "+" : ""}${delta.toFixed(2)}.${exact ? " The taxable amount must match this sum exactly." : ""}` +
+                                (boundary ? " The reference calculation accepts this difference due to rounding at its tolerance limit. Check the amount before sending." : ""),
+                        fix: "Check each VAT rate. For each group, add the line amounts and charges, subtract the allowances and compare the result with the taxable amount.",
+                        example: `"declaredTotals": { "subtotals": [{ "category": "${category ?? "S"}", "taxableAmount": ${match.taxableAmount.toFixed(2)} }] }`,
                         xpath: "/ubl:Invoice/cac:TaxTotal/cac:TaxSubtotal/cbc:TaxableAmount",
                         docsUrl: `${rules_DOCS}/${rule}`,
                     });
@@ -81151,7 +83383,8 @@ const baseInputRules = [
                             rule,
                             field: "BT-117",
                             severity: "fatal",
-                            message: `The VAT breakdown for category ${stated.category} at ${stated.rate}% states a VAT amount (BT-117) of ${round2(stated.taxAmount).toFixed(2)} ${inv.currency} on a taxable amount of ${round2(stated.taxableAmount).toFixed(2)}, which at that rate is ${expected.toFixed(2)}. ${rule} allows a difference of strictly less than 1.00.`,
+                            ...compareTotals(inv.currency, "BT-117", stated.taxAmount, stated.taxableAmount < 0 ? -expected : expected, groupIndex),
+                            message: `The VAT breakdown for category ${stated.category} at ${stated.rate}% states a VAT amount (BT-117) of ${round2(stated.taxAmount).toFixed(2)} ${inv.currency} on a taxable amount of ${round2(stated.taxableAmount).toFixed(2)}, which at that rate is ${(stated.taxableAmount < 0 ? -expected : expected).toFixed(2)}. ${rule} allows a difference of strictly less than 1.00.`,
                             fix: "Compute the group's VAT amount from its own taxable amount and rate, and check the rate matches the lines in the group.",
                             xpath: "/ubl:Invoice/cac:TaxTotal/cac:TaxSubtotal/cbc:TaxAmount",
                             docsUrl: `${rules_DOCS}/${rule}`,
@@ -81172,6 +83405,7 @@ const baseInputRules = [
                         rule,
                         field: "BT-117",
                         severity: "fatal",
+                        ...compareTotals(inv.currency, "BT-117", stated.taxAmount, 0, groupIndex),
                         message: `The VAT breakdown for category ${stated.category} states a VAT amount (BT-117) of ${round2(stated.taxAmount).toFixed(2)} ${inv.currency}. ${rule} requires it to be exactly 0: category ${stated.category} charges no VAT, and no tolerance applies.`,
                         fix: `Set the group's VAT amount to 0.00. If VAT is really due on these lines, their category is not ${stated.category}.`,
                         xpath: "/ubl:Invoice/cac:TaxTotal/cac:TaxSubtotal/cbc:TaxAmount",
@@ -81202,6 +83436,7 @@ const baseInputRules = [
                             rule: "BR-CO-17",
                             field: "BT-117",
                             severity: "fatal",
+                            ...(Math.round(stated.rate) === 0 && stated.rate !== 0 ? {} : compareTotals(inv.currency, "BT-117", stated.taxAmount, signed, groupIndex)),
                             message: `BR-CO-17 requires the VAT category tax amount (BT-117) to equal BT-116 × (BT-119 / 100). This group states ${round2(stated.taxAmount).toFixed(2)} against a stated taxable amount of ${round2(stated.taxableAmount).toFixed(2)} at ${stated.rate}%, which is ${signed.toFixed(2)} ${inv.currency}. The rule's tolerance is a whole unit of currency, ${bounds === "inclusive" ? "inclusive in the CII binding" : "exclusive"}, so this is outside it.`,
                             fix: `${looksLikeFractionRate(stated.category, stated.rate)
                                 ? `${fractionReason(stated.category)}: if ${stated.rate} is a rate kept as a fraction, the percentage is ${percentFromFraction(stated.rate)}, so correct the rate (BT-119 here, and BT-152 on any line that carries it too) rather than the amount. Otherwise, compute`
@@ -81216,7 +83451,7 @@ const baseInputRules = [
             // --- BR-CO-14: BT-110 = Σ BT-117, over the *stated* groups.
             const statedTaxAmounts = declaredSubtotals.filter((sub) => typeof sub.taxAmount === "number" && Number.isFinite(sub.taxAmount));
             if (statedTaxAmounts.length > 0) {
-                const statedSum = round2(statedTaxAmounts.reduce((sum, sub) => sum + round2(sub.taxAmount), 0));
+                const statedSum = sumAmounts(statedTaxAmounts.map(sub => sub.taxAmount));
                 const target = typeof declared.taxAmount === "number" && Number.isFinite(declared.taxAmount)
                     ? round2(declared.taxAmount)
                     : computed.taxAmount;
@@ -81225,7 +83460,8 @@ const baseInputRules = [
                         rule: "BR-CO-14",
                         field: "BT-110",
                         severity: "fatal",
-                        message: `BR-CO-14 requires the invoice total VAT amount (BT-110) to equal Σ BT-117. The breakdown groups state ${statedSum.toFixed(2)} between them, against a BT-110 of ${target.toFixed(2)} — a difference of ${round2(statedSum - target) > 0 ? "+" : ""}${round2(statedSum - target).toFixed(2)} ${inv.currency}.`,
+                        ...compareTotals(inv.currency, "BT-110", declared.taxAmount, statedSum),
+                        message: `BR-CO-14 requires the invoice total VAT amount (BT-110) to equal Σ BT-117. The breakdown groups state ${statedSum.toFixed(2)} between them, against a BT-110 of ${target.toFixed(2)} — a difference of ${round2(target - statedSum) > 0 ? "+" : ""}${round2(target - statedSum).toFixed(2)} ${inv.currency}.`,
                         fix: `Add the stated BT-117 of every breakdown group, each rounded to two decimals, and use that as BT-110. VAT is rounded per group and then summed, never computed on the document total.`,
                         example: `"declaredTotals": { "taxAmount": ${statedSum.toFixed(2)} }`,
                         xpath: "/ubl:Invoice/cac:TaxTotal/cbc:TaxAmount",
@@ -81245,16 +83481,39 @@ const baseInputRules = [
         // KoSIT imports R010/R020 as fatal for received XRechnung documents.
         const transportRequired = rules_isPeppol(inv) || isXr3Document(inv, ctx);
         const severity = transportRequired ? "fatal" : "warning";
+        const cii = ctx?.document?.root.local === "CrossIndustryInvoice";
+        const processPath = cii ? "/rsm:CrossIndustryInvoice/rsm:ExchangedDocumentContext/ram:BusinessProcessSpecifiedDocumentContextParameter/ram:ID"
+            : ctx?.document?.root.local === "CreditNote" ? "/cn:CreditNote/cbc:ProfileID" : "/ubl:Invoice/cbc:ProfileID";
         if (transportRequired && ctx?.document && rules_blank(ctx.document.profileId)) {
             out.push({
                 rule: "PEPPOL-EN16931-R001", severity: "fatal", field: "BT-23",
                 message: "The invoice does not identify its business process (BT-23).",
                 fix: "Supply the process identifier agreed with the receiver in ProfileID (UBL) or BusinessProcessSpecifiedDocumentContextParameter/ID (CII).",
-                xpath: "/ubl:Invoice/cbc:ProfileID",
+                xpath: processPath,
                 docsUrl: `${rules_DOCS}/PEPPOL-EN16931-R001`,
             });
         }
+        if (rules_isPeppol(inv) && ctx?.document) {
+            // OpenPeppol 3.0.21 allows the two French processes in UBL only.
+            const id = ctx.document.profileId?.trim();
+            const french = !cii && (id === "urn:peppol:france:billing:regulated" ||
+                id === "urn:peppol:france:billing:non-regulated");
+            if (!french && id !== "urn:fdc:peppol.eu:2017:poacc:billing:01:1.0" &&
+                id !== "urn:peppol:bis:billing_with_response") {
+                out.push({
+                    rule: "PEPPOL-EN16931-R007", severity: "fatal", field: "BT-23",
+                    message: "Peppol cannot route this invoice without a supported billing process identifier (BT-23).",
+                    fix: "Confirm the billing process with your buyer. Set " + (cii ? "BusinessProcessSpecifiedDocumentContextParameter/ID" : "ProfileID") +
+                        " to the agreed identifier and check again. For standard Peppol billing use urn:fdc:peppol.eu:2017:poacc:billing:01:1.0.",
+                    xpath: processPath, docsUrl: `${rules_DOCS}/PEPPOL-EN16931-R007`,
+                });
+            }
+        }
         const check = (party, rule, field, who, schemeRule, schemeField, path) => {
+            if (cii) {
+                const role = who === "seller" ? "Seller" : "Buyer";
+                path = `/rsm:CrossIndustryInvoice/rsm:SupplyChainTradeTransaction/ram:ApplicableHeaderTradeAgreement/ram:${role}TradeParty/ram:URIUniversalCommunication/ram:URIID`;
+            }
             const addr = party?.electronicAddress;
             if (!addr && !relevant)
                 return;
@@ -81264,14 +83523,17 @@ const baseInputRules = [
                     field,
                     severity,
                     message: `The ${who} electronic address (${field}) must be provided. This is the routing identifier a Peppol access point uses to deliver the document — a postal address and an email are not substitutes, and without it the invoice cannot be addressed on the network.`,
-                    fix: `Set ${who}.electronicAddress to the participant identifier and its scheme, e.g. scheme "9930" (German VAT ID) or "0204" (Leitweg-ID). The full list is the Peppol EAS code list (ISO 6523 ICD).`,
+                    fix: `Confirm the ${who}’s registered electronic address and scheme. Save both in the ${who} record and export again. ` +
+                        (cii ? "In CII, use URIID with schemeID inside URIUniversalCommunication." :
+                            inv.declaredTotals?.syntax === "ubl" ? "In UBL, put EndpointID with schemeID before PartyIdentification and PartyName in the party record." :
+                                `Set ${who}.electronicAddress with schemeId and value.`),
                     example: `"electronicAddress": { "schemeId": "9930", "value": "DE123456789" }`,
                     xpath: path,
                     docsUrl: `${rules_DOCS}/${rule}`,
                 });
                 return;
             }
-            if (addr && rules_blank(addr.schemeId)) {
+            if (!cii && addr && rules_blank(addr.schemeId)) {
                 out.push({
                     rule: schemeRule,
                     field: schemeField,
@@ -81321,7 +83583,11 @@ const baseInputRules = [
         return null;
     },
     // BR-61: credit-transfer payment means require an account identifier.
-    (inv) => {
+    (inv, ctx) => {
+        // UBL checks the transfer, CII checks the account if present and
+        // CII-SR-470 handles a missing account. Keep their identifiers distinct.
+        if (ctx?.document && (rules_isPeppol(inv) || isXr3Document(inv, ctx)))
+            return null;
         const payment = inv.payment;
         if (!payment || rules_blank(payment.meansCode))
             return null;
@@ -81460,7 +83726,7 @@ const baseInputRules = [
             allowanceChargesOf(inv, ctx).some((t) => supported.includes(t.entry.vatCategory));
         if (!taxed || !inv.seller)
             return null;
-        if (rules_sellerTaxIdentified(inv.seller))
+        if (sellerTaxIdentified(inv.seller, ctx))
             return null;
         // Element existence, matching both the official test (which asks only
         // whether cac:TaxRepresentativeParty is there) and this build's generator,
@@ -81598,19 +83864,14 @@ function notAnInvoiceObject(inv) {
         docsUrl: rules_LIMITS_DOCS,
     };
 }
-/**
- * Every rule over one input: the findings `validateInput` sorts into errors,
- * warnings and information, in rule order. Accepts business facts as
- * `validateInput` does.
- */
-function runInputRules(input) {
-    return evaluate(input);
+function runInputRules(input, options) {
+    return evaluate(input, undefined, options?.syntax);
 }
 /** Internal entry point for validate(). Never trust a JSON property to enable an XML extension. */
 function runDocumentRules(input, document) {
     return evaluate(input, document);
 }
-function evaluate(input, document) {
+function evaluate(input, document, syntax) {
     const notAnObject = notAnInvoiceObject(input);
     if (notAnObject)
         return [notAnObject];
@@ -81662,10 +83923,46 @@ function evaluate(input, document) {
     // `makeRuleContext` records the throw instead of propagating it, so a rule
     // that swallows the defect still swallows it and the one rule that does not
     // still raises it, at the point in the run where it always did.
-    const context = { ...makeRuleContext(inv), document };
+    // A selection left over from a different profile in an editor cannot
+    // change the binding of a fixed-syntax invoice. Imported XML always
+    // uses the source tree. Only core and Peppol offer both generators.
+    const targetSyntax = document ? undefined :
+        inv.profile === "xrechnung-ubl" ? "ubl" :
+            inv.profile === "xrechnung-cii" || inv.profile === "facturx-en16931" ? "cii" : syntax;
+    const context = { ...makeRuleContext(inv), document, syntax: targetSyntax };
     run(inputRules, inv, context);
+    // A syntax-neutral Peppol model can also be written as CII. Only check
+    // German domestic UBL requirements when the caller selected that output.
+    // XML readers always check their original tree, never a regenerated copy.
+    if (!document && targetSyntax === "ubl" && inv.profile === "peppol-bis-3" &&
+        typeof inv.seller?.address?.countryCode === "string" && inv.seller.address.countryCode.trim().toUpperCase() === "DE" &&
+        typeof inv.buyer?.address?.countryCode === "string" && inv.buyer.address.countryCode.trim().toUpperCase() === "DE" &&
+        !typeError && !out.some(f => f.severity === "fatal")) {
+        try {
+            const root = xml_parse_parseXml(generateXRechnungUBL(inv, { indent: "" }));
+            peppolUblHeader(root, (rule, field, message, fix) => {
+                out.push({ rule, field, severity: "fatal", message, fix, docsUrl: `${rules_DOCS}/${rule}` });
+            });
+        }
+        catch (error) {
+            // A rejected value must never turn validation into an exception or
+            // put the submitted XML in the response.
+            if (error instanceof TypeError || error instanceof RangeError)
+                typeError = error;
+            else if (error instanceof ParseError)
+                out.push({
+                    rule: "ATW-XSD-UBL-STRUCTURE", field: [], severity: "fatal",
+                    message: "The generated UBL file could not be read for the German domestic checks.",
+                    fix: "Check the size of attachments and remove any invalid XML characters before exporting again.",
+                    docsUrl: `${rules_DOCS}/ATW-XSD-UBL-STRUCTURE`,
+                });
+            else
+                throw error;
+        }
+    }
     if (document)
-        out.push(...documentRules(inv, document.root, context));
+        for (const finding of documentRules(inv, document.root, context))
+            out.push(finding);
     if (document && (isXrExtension(inv, context) || isXrCvd(inv, context))) {
         const overrides = new Map(isXrExtension(inv, context) ? [
             ["BR-CL-10", "BR-DEX-04"], ["BR-CL-11", "BR-DEX-05"], ["BR-CL-21", "BR-DEX-06"],
@@ -81691,10 +83988,20 @@ function evaluate(input, document) {
             docsUrl: rules_LIMITS_DOCS,
         });
     }
+    // Currency conflicts make even a numerically sound delta misleading.
+    // Invalid numbers can also cause a fallback total to replace a summand.
+    // Keep the diagnostics but withhold machine-readable amounts until recheck.
+    if (out.some(f => f.correction) && (unsafeOperands(inv, out) || (document && ambiguousSource(document.root, inv)))) {
+        withholdAmounts(out);
+    }
+    else if (out.some(f => f.correction)) {
+        reviewDependencies(inv, out, !!document && !document.root.children.some(n => n.local === "PrepaidPayment"), document?.root);
+    }
     return out;
 }
 
 ;// CONCATENATED MODULE: ./node_modules/@attestwire/en16931/dist/validate.js
+
 /**
  * `validate` — a file in, findings out.
  *
@@ -81716,6 +84023,9 @@ function evaluate(input, document) {
  * never fatal, see facturx-findings.ts), which are about the PDF around the
  * XML and so have no line to carry.
  */
+
+
+
 
 
 
@@ -81838,7 +84148,10 @@ function validate(document, options = {}) {
     }
     const invoice = options.profile ? { ...parsed.invoice, profile: options.profile } : parsed.invoice;
     const findings = runDocumentRules(invoice, { root, customizationId: parsed.customizationId?.trim(), profileId: parsed.profileId }).map((f) => {
-        const { location, xpath } = locateFinding(f.xpath, root, syntax);
+        const sourcePosition = f.location;
+        const { location, xpath } = sourcePosition
+            ? { location: sourcePosition, xpath: sourcePosition.exact ? sourcePosition.path : f.xpath }
+            : (f.correction && locateAmount(f.correction, root, syntax)) ?? locateFinding(f.xpath, root, syntax);
         const out = { ...f, location: container === null ? location : { ...location, attachment: container } };
         if (xpath === undefined)
             delete out.xpath;
@@ -81846,6 +84159,22 @@ function validate(document, options = {}) {
             out.xpath = xpath;
         return out;
     });
+    // Check the source before flattening repeated XML fields loses information.
+    // Use BT-24, not the caller override or inferred profile. Other Peppol
+    // documents and CII release families can use different schemas.
+    const xr = generate_CUSTOMIZATION_IDS["xrechnung-ubl"];
+    const declared = parsed.customizationId?.trim();
+    const peppol = declared === generate_CUSTOMIZATION_IDS["peppol-bis-3"];
+    if (peppol || declared === xr || declared?.startsWith(xr + "#")) {
+        const issue = schemaError(root, container);
+        // A duplicate amount may already have been flattened to the first value.
+        if (issue)
+            withholdAmounts(findings);
+        // Keep the more specific calendar diagnosis for the same element.
+        if (issue && !findings.some(f => f.rule === issue.rule ||
+            (f.rule === "ATW-DATE-NOT-A-CALENDAR-DATE" && f.location?.path === issue.location?.path)))
+            findings.push(issue);
+    }
     // The container's findings, about the PDF around the XML: after the engine's
     // findings about the profile and before the rules, as findings about the
     // whole file come first. The ones that set the PDF against the XML's BT-24
@@ -81895,6 +84224,57 @@ function validate(document, options = {}) {
     };
 }
 // ---------------------------------------------------------------------------
+// Only relax a calendar finding when the source identifies one unambiguous
+// format-102 date. A parsed ISO value alone can hide malformed source text.
+function ciiCalendarField(root, invoice, f) {
+    const prior = f.rule === "ATW-DATE-NOT-A-CALENDAR-DATE" && f.field === "BT-26";
+    const period = f.rule === "BR-29" && (f.field === "BT-73" || f.field === "BT-74");
+    const delivery = f.rule === "ATW-DATE-NOT-A-CALENDAR-DATE" && f.field === "BT-72";
+    if (!prior && !period && !delivery)
+        return;
+    if (prior && invoice.precedingInvoices?.length !== 1)
+        return;
+    const { rsm, ram, udt, qdt } = CII_NAMESPACES;
+    const one = (node, ns, local) => {
+        const matches = node?.children.filter(c => c.namespace === ns && c.local === local);
+        return matches?.length === 1 ? matches[0] : undefined;
+    };
+    const transaction = one(root, rsm, "SupplyChainTradeTransaction");
+    const settlement = one(transaction, ram, "ApplicableHeaderTradeSettlement");
+    const group = delivery
+        ? one(one(transaction, ram, "ApplicableHeaderTradeDelivery"), ram, "ActualDeliverySupplyChainEvent")
+        : one(settlement, ram, prior ? "InvoiceReferencedDocument" : "BillingSpecifiedPeriod");
+    const read = (name, iso) => {
+        const node = one(one(group, ram, name), prior ? qdt : udt, "DateTimeString");
+        if (!node || node.children.length || attr(node, "format") !== "102" ||
+            !/^(?!00)\d{4}(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])$/.test(node.text) ||
+            iso?.replace(/-/g, "") !== node.text)
+            return;
+        return iso;
+    };
+    if (delivery) {
+        const iso = read("OccurrenceDateTime", invoice.deliveryDate);
+        if (iso && !isIsoDate(iso))
+            return { label: "delivery date" };
+        return;
+    }
+    if (prior) {
+        const iso = read("FormattedIssueDateTime", invoice.precedingInvoices?.[0]?.issueDate);
+        if (iso && !isIsoDate(iso))
+            return { label: "issue date of the preceding invoice" };
+        return;
+    }
+    // CII BR-29 still rejects a reversed range even if one day is impossible.
+    // Require an ordered pair and a real calendar day at the other endpoint.
+    const start = read("StartDateTime", invoice.invoicingPeriod?.startDate);
+    const end = read("EndDateTime", invoice.invoicingPeriod?.endDate);
+    if (!start || !end || start > end)
+        return;
+    const first = f.field === "BT-73";
+    const iso = first ? start : end;
+    if (!isIsoDate(iso) && isIsoDate(first ? end : start))
+        return { label: first ? "billing period start date" : "billing period end date" };
+}
 // XRechnung 3.0.2, scenarios.xml and CII-DT-097. Keep strict findings
 // intact unless the caller explicitly selects the compatibility estimate.
 function assess(findings, mode, root, invoice, syntax, declared) {
@@ -81906,6 +84286,7 @@ function assess(findings, mode, root, invoice, syntax, declared) {
     const reasons = new Set();
     let kositAccepted = true;
     let blockingDate = "";
+    let missingBreakdown = "";
     for (const f of findings) {
         if (f.severity !== "fatal")
             continue;
@@ -81944,20 +84325,39 @@ function assess(findings, mode, root, invoice, syntax, declared) {
                 }
             }
         }
+        if (syntax === "cii" && !reason) {
+            const field = ciiCalendarField(root, invoice, f);
+            if (field) {
+                reason = (f.shortMessage ?? "Check the " + field.label + ".") +
+                    " Strict validation rejects this date. KoSIT can accept the eight digits even when the day does not exist.";
+                f.message = reason;
+                f.fix = "Confirm the " + field.label + " on the original invoice and enter it as YYYYMMDD.";
+            }
+        }
+        if (syntax === "cii" && f.rule === "BR-S-01" &&
+            invoice.lines.filter(line => line.vatCategory === "S").length >= 2 &&
+            !invoice.declaredTotals?.subtotals?.some(group => group.category === "S")) {
+            // KoSIT 1.6.3 / CII BR-S-01 sums line and header counts. Do not
+            // silently approve a missing VAT group on the strength of that count.
+            missingBreakdown = "The standard-rate VAT breakdown is missing. KoSIT can count two standard-rated lines and overlook the missing group. Both Attestwire modes still require it, even when the total is zero.";
+            f.message = missingBreakdown;
+        }
         if (!reason) {
             kositAccepted = false;
             continue;
         }
         if (reasons.size < 5)
             reasons.add(reason);
-        if (f.rule !== "ATW-DATE-NOT-A-CALENDAR-DATE")
+        if (f.message !== reason)
             f.message = reason + " " + f.message;
         if (mode === "kosit")
             f.severity = "warning";
     }
+    if (missingBreakdown)
+        reasons.add(missingBreakdown);
     if (blockingDate)
         reasons.add(blockingDate);
-    else if (reasons.size && !kositAccepted)
+    else if (!missingBreakdown && reasons.size && !kositAccepted)
         reasons.add("Other errors still block acceptance.");
     return { mode, strictValid, kositAccepted, configuration,
         explanation: reasons.size ? [...reasons].join(" ") : "The strict verdict and the KoSIT estimate agree." };
@@ -82067,7 +84467,6 @@ function undecodable({ problem, label }) {
 /** Profiles that exist in only one syntax. en16931 is either. */
 const PROFILE_SYNTAX = {
     "xrechnung-ubl": "ubl",
-    "peppol-bis-3": "ubl",
     "xrechnung-cii": "cii",
     "facturx-en16931": "cii",
 };
@@ -83057,7 +85456,7 @@ function buildSarif(results, { engineVersion, generatedAt, rulesetVersions } = {
  * `test/metadata.test.js`, which compares this string against both the installed
  * package and the exact pin in our own `package.json`.
  */
-const ENGINE_VERSION = "1.15.0";
+const ENGINE_VERSION = "1.23.0";
 
 /** Name reported in the SARIF driver and the summary. */
 const ENGINE_NAME = "@attestwire/en16931";
