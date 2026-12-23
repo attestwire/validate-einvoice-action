@@ -1,6 +1,6 @@
 {
   "name": "validate-einvoice-action",
-  "version": "1.19.0",
+  "version": "1.19.1",
   "private": true,
   "description": "GitHub Action that validates EN 16931 e-invoices (UBL, CII, Factur-X PDF) in CI.",
   "type": "module",
@@ -20,11 +20,14 @@
     "all": "npm run build && npm test"
   },
   "dependencies": {
-    "@actions/core": "1.11.1",
-    "@actions/glob": "^0.7.0",
-    "@attestwire/en16931": "1.23.0"
+    "@actions/core": "3.0.1",
+    "@attestwire/en16931": "1.23.3",
+    "tinyglobby": "0.2.17"
   },
   "devDependencies": {
     "@vercel/ncc": "^0.45.0"
+  },
+  "overrides": {
+    "undici": "^6.29.2"
   }
 }

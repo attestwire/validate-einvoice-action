@@ -9,7 +9,8 @@
 
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
-import * as glob from "@actions/glob";
+import { glob } from "tinyglobby";
+import { homedir } from "node:os";
 import { PROFILES, validateFile } from "./read.js";
 import { validateFileViaApi } from "./api.js";
 import { buildSarif, emitAnnotations, shouldFail, summaryMarkdown, tally } from "./report.js";
@@ -92,9 +93,39 @@ export function readInputs(core) {
 
 /** Expand the glob, sorted so the report is stable across runs. */
 export async function discover(patterns) {
-  const globber = await glob.create(patterns, { followSymbolicLinks: false });
-  const found = await globber.glob();
-  return found.filter((f) => /\.(xml|pdf)$/i.test(f)).sort();
+  // Evaluate exclusions in order. A later positive pattern can add a file back.
+  // Never hand an all-negative pattern list to a globber that infers **/*.
+  const selected = new Set();
+  const ignore = [];
+  async function collect(pattern) {
+    // Keep unrelated roots separate, including runner temp directories outside cwd.
+    const files = await glob(pattern, {
+      cwd: path.parse(pattern).root, ignore: [...ignore],
+      absolute: true, onlyFiles: true, dot: true,
+      expandDirectories: true, followSymbolicLinks: false,
+      caseSensitiveMatch: process.platform !== "win32",
+      braceExpansion: false, extglob: false,
+    });
+    for (const file of files) {
+      if (/\.(xml|pdf)$/i.test(file)) selected.add(path.normalize(file));
+    }
+  }
+  for (let line of patterns.split("\n").reverse()) {
+    line = line.trim();
+    if (!line || line.startsWith("#")) continue;
+    let exclude = false;
+    while (line.startsWith("!")) {
+      exclude = !exclude;
+      line = line.slice(1);
+    }
+    if (!line) continue;
+    if (path.sep === "\\") line = line.replaceAll("\\", "/");
+    if (line.startsWith("~/")) line = homedir().split(path.sep).join("/") + line.slice(1);
+    const pattern = path.resolve(line).split(path.sep).join("/");
+    if (exclude) ignore.push(pattern);
+    else await collect(pattern);
+  }
+  return [...selected].sort();
 }
 
 /**
