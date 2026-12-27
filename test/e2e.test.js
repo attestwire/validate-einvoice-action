@@ -179,3 +179,15 @@ test("the bundle needs no network and no key in local mode", async () => {
   assert.equal(r.code, 0, r.stderr || r.stdout);
   assert.equal(r.outputs.valid, "true");
 });
+
+test("the runner reads INPUT_LANGUAGE and preserves the error location and outcome", async () => {
+  const result = await runAction({
+    files: path.join(FIXTURES, "xrechnung-ubl-missing-buyer-reference.xml"),
+    language: "fr",
+  });
+  assert.equal(result.code, 1);
+  assert.equal(result.outputs.valid, "false");
+  assert.match(result.stdout, /::error .*line=2.*référence de l’acheteur/);
+  assert.match(result.summary, /BuyerReference/);
+  assert.match(result.summary, /EN: XRechnung requires/);
+});
