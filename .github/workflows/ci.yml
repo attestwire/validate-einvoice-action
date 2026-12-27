@@ -108,6 +108,7 @@ jobs:
         uses: ./
         with:
           files: test/fixtures/xrechnung-ubl-missing-buyer-reference.xml
+          language: fr
           sarif: broken.sarif
 
       - name: The broken fixture must fail the step, and be located on its line

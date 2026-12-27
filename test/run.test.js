@@ -376,3 +376,42 @@ test("api mode: a line in an XML document is used as it is", async () => {
   await run(core, { fetchImpl });
   assert.equal(core.calls.errors[0].startLine, 2);
 });
+
+test("language changes annotations and summary only, leaving SARIF and exit status stable", async () => {
+  const files = inFixtures("xrechnung-ubl-missing-buyer-reference.xml");
+  const cwd = await mkdtemp(path.join(tmpdir(), "invoice-language-"));
+  const core = fakeCore({files, language:"de", sarif:"de.sarif"});
+  const actual = await run(core,{cwd});
+  assert.match(core.calls.errors[0].message,/Käuferreferenz/);
+  assert.match(core.calls.summary,/Fragen Sie den Käufer/);
+  assert.match(core.calls.summary,/EN: XRechnung requires/);
+  assert.equal(core.calls.outputs.valid,"false");
+  assert.doesNotMatch(await readFile(actual.sarifPath,"utf8"),/Käuferreferenz/);
+  assert.equal(actual.results[0].findings[0].rule,"BR-DE-15");
+  assert.throws(()=>readInputs(withFiles({language:"unknown"})),/No check ran/);
+});
+
+test("hosted findings use the same display language without sharing the language choice",async()=>{
+  const core=fakeCore({files: inFixtures("xrechnung-ubl-minimal.xml"),language:"de","api-key":"fixture"});
+  const fetchImpl=fakeFetch([{status:200,body:{...apiOk.body,valid:false,errors:[
+    {rule:"BR-DE-15",field:"BT-10",severity:"fatal",message:"Missing reference",fix:"Confirm it"}
+  ]}}]);
+  await run(core,{fetchImpl});
+  assert.match(core.calls.summary,/Käuferreferenz/);
+  assert.match(core.calls.summary,/EN: Confirm it/);
+  assert.equal(core.calls.outputs.valid,"false");
+});
+
+test("every supported language puts the next step in the annotation",async()=>{
+  const { FINDING_LANGUAGES, localizeFinding } = await import("@attestwire/en16931");
+  const files = inFixtures("xrechnung-ubl-missing-buyer-reference.xml");
+  for (const language of FINDING_LANGUAGES) {
+    const core = fakeCore({files,language});
+    const { results } = await run(core);
+    const f = results[0].findings[0];
+    const translated = localizeFinding(f,language);
+    assert.ok(core.calls.errors[0].message.includes(translated.fix),language);
+    assert.ok(core.calls.summary.includes(f.fix),language);
+    assert.equal(core.calls.outputs.valid,"false");
+  }
+});

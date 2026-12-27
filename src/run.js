@@ -11,6 +11,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { glob } from "tinyglobby";
 import { homedir } from "node:os";
+import { FINDING_LANGUAGES, localizeFinding } from "@attestwire/en16931";
 import { PROFILES, validateFile } from "./read.js";
 import { validateFileViaApi } from "./api.js";
 import { buildSarif, emitAnnotations, shouldFail, summaryMarkdown, tally } from "./report.js";
@@ -50,6 +51,9 @@ export function readInputs(core) {
         "IDE settings and every other XML file, and each of those would fail the build as not an invoice.",
     );
   }
+  const language = (core.getInput("language") || "en").trim().toLowerCase() || "en";
+  if (!FINDING_LANGUAGES.includes(language))
+    throw new Error("No check ran. Set language to one of " + FINDING_LANGUAGES.join(", ") + " or omit it for English.");
   const profile = (core.getInput("profile") || "").trim();
   const failOn = (core.getInput("fail-on") || "error").trim().toLowerCase();
   const apiKey = (core.getInput("api-key") || "").trim();
@@ -85,7 +89,7 @@ export function readInputs(core) {
   }
 
   return {
-    files, profile, failOn, apiKey, record, maxCharacters,
+    files, profile, language, failOn, apiKey, record, maxCharacters,
     sarif, summary, annotations, apiUrl,
     mode: apiKey ? "api" : "local",
   };
@@ -193,8 +197,19 @@ export async function run(core, { fetchImpl = fetch, cwd = process.cwd() } = {})
   const counts = tally(results);
   const provenance = results.find((r) => r.provenance)?.provenance ?? null;
 
+  // Translate after validation, for people only. SARIF and outputs retain
+  // their original diagnostics, rule IDs, locations and failure decisions.
+  const display = inputs.language === "en" ? results : results.map(result => ({
+    ...result,
+    findings: result.findings.map(f => {
+      if (typeof f.fix !== "string" || typeof f.message !== "string") return f;
+      const view = localizeFinding(f, inputs.language);
+      if (!view.translated) return f;
+      return { ...f, message: view.message, fix: view.fix, englishDetail: view.original };
+    }),
+  }));
   const shown = inputs.annotations
-    ? emitAnnotations(results, core, { summary: inputs.summary })
+    ? emitAnnotations(display, core, { summary: inputs.summary })
     : { annotated: 0, notAnnotated: 0 };
 
   let sarifPath = "";
@@ -210,7 +225,7 @@ export async function run(core, { fetchImpl = fetch, cwd = process.cwd() } = {})
   }
 
   if (inputs.summary) {
-    const markdown = summaryMarkdown(results, {
+    const markdown = summaryMarkdown(display, {
       mode: inputs.mode,
       engineVersion: ENGINE_VERSION,
       failOn: inputs.failOn,

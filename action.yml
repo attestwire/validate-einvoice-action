@@ -16,6 +16,13 @@ inputs:
       (auto-detected); a Factur-X / ZUGFeRD PDF is recognised by its content
       and the embedded CII XML is validated.
     required: true
+  language:
+    description: >-
+      Show invoice errors and fixes in your team's language. Use a two-letter
+      EU language code such as fr for French. The default is en. The job
+      summary retains English details and SARIF stays in English.
+    required: false
+    default: "en"
   profile:
     description: >-
       Force the profile every document is judged against — one of `en16931`,

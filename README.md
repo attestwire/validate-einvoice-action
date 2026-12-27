@@ -8,10 +8,10 @@ By default the check runs on your GitHub runner without sending invoices to Atte
 
 [![CI](https://github.com/attestwire/validate-einvoice-action/actions/workflows/ci.yml/badge.svg)](https://github.com/attestwire/validate-einvoice-action/actions/workflows/ci.yml)
 [![Marketplace](https://img.shields.io/badge/marketplace-validate--e--invoice-blue)](https://github.com/marketplace/actions/validate-e-invoice-en-16931)
-[![engine: @attestwire/en16931 1.23.3](https://img.shields.io/badge/engine-%40attestwire%2Fen16931%401.23.3-blue)](https://www.npmjs.com/package/@attestwire/en16931)
+[![engine: @attestwire/en16931 1.26.0](https://img.shields.io/badge/engine-%40attestwire%2Fen16931%401.26.0-blue)](https://www.npmjs.com/package/@attestwire/en16931)
 [![licence: MIT](https://img.shields.io/badge/licence-MIT-blue.svg)](LICENSE)
 
-**Security update for existing workflows.** Earlier versions can stall when reading an invoice. Replace the version after `attestwire/validate-einvoice-action@` with `v1.19.1`. Run your usual sample check and confirm the expected document count in the job summary. If you pin a commit, use the commit for this release.
+**Security update for existing workflows.** Earlier versions can stall when reading an invoice. Replace the version after `attestwire/validate-einvoice-action@` with `v1.20.0`. Run your usual sample check and confirm the expected document count in the job summary. If you pin a commit, use the commit for this release.
 
 ## Quickstart
 
@@ -19,7 +19,7 @@ Add these steps to a GitHub Actions job and replace the paths with your invoice 
 
 ```yaml
 - uses: actions/checkout@v7
-- uses: attestwire/validate-einvoice-action@v1.19.1
+- uses: attestwire/validate-einvoice-action@v1.20.0
   with:
     files: |
       invoices/**/*.xml
@@ -52,9 +52,16 @@ rules it cannot meet: those profiles carry too little to be an EN 16931 invoice.
 
 ## Inputs
 
+To help a teammate correct a rejected invoice, set `language` to one of the 24 official EU language codes. Translation runs on the runner. If you set `api-key`, the Action still sends files to the configured API.
+
+`bg cs da de el en es et fi fr ga hr hu it lt lv mt nl pl pt ro sk sl sv`
+
+The Action explains 454 invoice rules and 12 file or profile problems. Workflow setup errors and other messages can still appear in English.
+
 | Input | Default | Description |
 | --- | --- | --- |
 | `files` | *(required)* | Glob of the invoice files to validate, one pattern per line. `!` prefixes an exclusion. |
+| `language` | `en` | Show fixes in the language your team uses. Add `language: fr` under `with:` for French. Annotations use the selected language. The summary keeps the English details alongside each translation. SARIF and the failure threshold stay the same. |
 | `profile` | *(from the document)* | Force the profile every document is judged against: `en16931`, `xrechnung-ubl`, `xrechnung-cii`, `facturx-en16931`, `peppol-bis-3`. Local mode only. |
 | `fail-on` | `error` | `error` fails on fatal findings; `warning` fails on fatal **or** warning. |
 | `api-key` | *(none)* | Supplying it switches to **api mode** (see below). Pass via `secrets`. |
@@ -82,7 +89,7 @@ falling back to a default and reporting green for a reason nobody can see.
 
 ```yaml
 - id: invoices
-  uses: attestwire/validate-einvoice-action@v1.19.1
+  uses: attestwire/validate-einvoice-action@v1.20.0
   with:
     files: "invoices/**/*.xml"
     fail-on: warning
@@ -148,7 +155,7 @@ its page on [attestwire.com/rules](https://attestwire.com/rules):
 >
 > **12** documents · **1** error · **0** warnings · **3** informational
 >
-> Mode: **local** · Rules: bundled `@attestwire/en16931@1.23.3` — pinned, offline, no key · Fails on: `error`
+> Mode: **local** · Rules: bundled `@attestwire/en16931@1.26.0` — pinned, offline, no key · Fails on: `error`
 >
 > ### FAIL — `invoices/2026-000142.xml`
 > UBL · xrechnung-ubl
@@ -161,7 +168,7 @@ its page on [attestwire.com/rules](https://attestwire.com/rules):
 `permissions: security-events: write`:
 
 ```yaml
-- uses: attestwire/validate-einvoice-action@v1.19.1
+- uses: attestwire/validate-einvoice-action@v1.20.0
   id: invoices
   with:
     files: "invoices/**/*.xml"
@@ -193,7 +200,7 @@ your invoice broke or the rules moved.
 
 So this action ships the engine **pinned**:
 
-- **Local mode (default)** — `@attestwire/en16931@1.23.3` is bundled into
+- **Local mode (default)** — `@attestwire/en16931@1.26.0` is bundled into
   `dist/index.js`. A given tag of this action always runs exactly those rules.
   Same commit, same verdict, on any runner, offline, forever. You upgrade rules
   the way you upgrade any dependency: by bumping the action's tag, in a pull
@@ -229,7 +236,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: attestwire/validate-einvoice-action@v1.19.1
+      - uses: attestwire/validate-einvoice-action@v1.20.0
         with:
           files: "invoices/**/*.xml"
           # On the weekly run only, judge against the current rule set.
@@ -251,7 +258,7 @@ time it was sent. The URLs land in the `record-urls` output and in the job
 summary.
 
 ```yaml
-- uses: attestwire/validate-einvoice-action@v1.19.1
+- uses: attestwire/validate-einvoice-action@v1.20.0
   with:
     files: "invoices/**/*.xml"
     api-key: ${{ secrets.ATTESTWIRE_API_KEY }}

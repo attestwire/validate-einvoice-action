@@ -276,7 +276,7 @@ export function summaryMarkdown(results, { mode, engineVersion, failOn, provenan
       for (const f of r.findings) {
         out.push(
           `| ${SEVERITY_MARK[f.severity] ?? f.severity} | ${ruleCell(f.rule)} | ${escapeCell(terms(f.field))} ` +
-            `| ${escapeCell(f.message)} | ${escapeCell(f.fix)} |`,
+            `| ${escapeCell(f.englishDetail ? f.message + " · EN: " + f.englishDetail.message : f.message)} | ${escapeCell(f.englishDetail ? f.fix + " · EN: " + f.englishDetail.fix : f.fix)} |`,
         );
       }
       out.push("");
