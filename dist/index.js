@@ -69524,7 +69524,7 @@ function buildSarif(results, { engineVersion, generatedAt, rulesetVersions } = {
  * `test/metadata.test.js`, which compares this string against both the installed
  * package and the exact pin in our own `package.json`.
  */
-const ENGINE_VERSION = "1.26.0";
+const ENGINE_VERSION = "1.26.1";
 
 /** Name reported in the SARIF driver and the summary. */
 const ENGINE_NAME = "@attestwire/en16931";
