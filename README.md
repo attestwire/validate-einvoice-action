@@ -50,6 +50,14 @@ refused for the same reason.
 A Factur-X MINIMUM or BASIC WL file fails with `AW-PROFILE-SUBSET` ahead of the
 rules it cannot meet: those profiles carry too little to be an EN 16931 invoice.
 
+## XRechnung prüfen, wenn die Käuferreferenz fehlt (BR-DE-15)
+
+Die Käuferreferenz hilft dem Empfänger, die Rechnung zuzuordnen. Um den Fehler vor dem Versand zu finden, ergänzen Sie im Beispiel oben unter `with` auf derselben Ebene wie `files` die Zeile `language: de`. Verwenden Sie Testdaten, da Werte im Protokoll erscheinen können. Ohne `api-key` prüft die Action kostenlos auf dem Runner. GitHub kann Laufzeit berechnen.
+
+Fehlt die Referenz, sehen Sie `BR-DE-15` in der Jobübersicht. Ergänzen Sie die vom Käufer bestätigte Referenz in Ihrer Rechnungssoftware im Feld Käuferreferenz (BT-10). Prüfen Sie den neuen XML-Export erneut. Wenn die Datei in der Übersicht erscheint und `BR-DE-15` fehlt, ist dieser Fehler behoben. Ob der Wert stimmt und der Empfänger die Rechnung annimmt, bleibt offen.
+
+[Mit einer Beispielrechnung üben](https://attestwire.com/de/rules/BR-DE-15)
+
 ## Inputs
 
 To help a teammate correct a rejected invoice, set `language` to one of the 24 official EU language codes. Translation runs on the runner. If you set `api-key`, the Action still sends files to the configured API.
